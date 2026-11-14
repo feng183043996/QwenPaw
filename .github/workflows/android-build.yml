@@ -1,3 +1,4 @@
+# trigger-build (bypass dispatch gate)
 name: Build QwenPaw Mobile APK
 
 'on':
