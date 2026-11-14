@@ -1,6 +1,6 @@
 name: Build QwenPaw Mobile APK
 
-on:
+'on':
   push:
     branches: [design/mobile-ui-convergence]
   workflow_dispatch:
