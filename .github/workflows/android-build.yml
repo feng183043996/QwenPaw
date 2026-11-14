@@ -1,0 +1,58 @@
+name: Build QwenPaw Mobile APK
+
+on:
+  push:
+    branches: [design/mobile-ui-convergence]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-menu: 30
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: design/mobile-ui-convergence
+          fetch-depth: 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Cache Expo
+        uses: actions/cache@v4
+        with:
+          path: ~/.expo
+          key: expo-${{ runner.os }}-${{ hashFiles('apps/qwenpaw-mobile/package-lock.json') }}
+          restore-keys: |
+            expo-${{ runner.os }}-
+
+      - name: Install dependencies
+        working-directory: apps/qwenpaw-mobile
+        run: npm ci
+
+      - name: Prebuild Android
+        working-directory: apps/qwenpaw-mobile
+        run: npx expo prebuild --platform android --clean
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Build APK
+        working-directory: apps/qwenpaw-mobile/android
+        run: ./gradlew assembleRelease
+        env:
+          EXPO_PUBLIC_ENV: production
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: QwenPaw-Mobile-PR7378
+          path: apps/qwenpaw-mobile/android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 14
