@@ -37,6 +37,7 @@ _STARTUP_ENVIRONMENT = (
             "PROCESSOR_ARCHITECTURE",
             "PROCESSOR_ARCHITEW6432",
             "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
             "SYSTEMDRIVE",
             "SYSTEMROOT",
             "TEMP",
@@ -44,7 +45,9 @@ _STARTUP_ENVIRONMENT = (
             "TMPDIR",
             "USERPROFILE",
             "WINDIR",
+            "QWENPAW_BACKEND_INSTANCE",
             "QWENPAW_DEPENDENCY_MAINTENANCE",
+            "QWENPAW_DEPENDENCY_READER_SCOPE",
             "QWENPAW_DEPENDENCY_STATE_DIR",
         },
     )
@@ -52,7 +55,11 @@ _STARTUP_ENVIRONMENT = (
 )
 _AMBIENT_IMPORT_ENVIRONMENT = frozenset({"PYTHONHOME", "PYTHONPATH"})
 _PRIVATE_ENVIRONMENT_CONTROL = frozenset(
-    name.upper() for name in _STARTUP_ENVIRONMENT
+    # SSL_CERT_DIR was already a legal explicit plugin setting. Inheriting
+    # the host default must not newly prohibit that existing override.
+    name.upper()
+    for name in _STARTUP_ENVIRONMENT
+    if name != "SSL_CERT_DIR"
 ) | frozenset(
     {
         "HOME",
@@ -176,17 +183,20 @@ class _ThreadPipeReader:
 
     def _run(self) -> None:
         """Read stdin until EOF without blocking the asyncio loop."""
-        read = getattr(self._handle, "read1", None)
-        if read is None:
-            read = self._handle.read
-        while True:
-            try:
-                data = read(64 * 1024)
-                self._loop.call_soon_threadsafe(self._deliver, data)
-            except (OSError, RuntimeError, ValueError):
-                return
-            if not data:
-                return
+        try:
+            read = getattr(self._handle, "read1", None)
+            if read is None:
+                read = self._handle.read
+            while True:
+                try:
+                    data = read(64 * 1024)
+                    self._loop.call_soon_threadsafe(self._deliver, data)
+                except (OSError, RuntimeError, ValueError):
+                    return
+                if not data:
+                    return
+        finally:
+            self._handle.close()
 
 
 class _WindowsThreadHandle:
@@ -506,6 +516,10 @@ def _hash_code_root(code_root: Path) -> str:
         if path.is_file()
         and "__pycache__" not in path.parts
         and path.suffix != ".pyc"
+        # Match channel_protocol.artifacts: the host publishes this receipt
+        # after activation, without changing the executable artifact.
+        and path.relative_to(code_root).as_posix()
+        != ".plugin-install-commit.json"
     ]
     for path in sorted(
         files,
@@ -545,6 +559,30 @@ def _capture_protocol_output() -> Any:
         raise _fail(
             "PROTOCOL_HANDLE_INVALID",
             "Unable to duplicate protocol stdout",
+        ) from exc
+
+
+def _capture_protocol_input() -> Any:
+    """Keep Windows protocol input private from SDK subprocess stdin."""
+    try:
+        protocol_fd = os.dup(0)
+        try:
+            os.set_inheritable(protocol_fd, False)
+            protocol_input = os.fdopen(protocol_fd, "rb")
+        except BaseException:
+            os.close(protocol_fd)
+            raise
+        try:
+            with open(os.devnull, "rb") as ordinary_input:
+                os.dup2(ordinary_input.fileno(), 0, inheritable=True)
+            return protocol_input
+        except BaseException:
+            protocol_input.close()
+            raise
+    except (OSError, ValueError) as exc:
+        raise _fail(
+            "PROTOCOL_HANDLE_INVALID",
+            "Unable to isolate protocol stdin",
         ) from exc
 
 

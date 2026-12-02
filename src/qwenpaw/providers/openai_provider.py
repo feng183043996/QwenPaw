@@ -522,6 +522,12 @@ class OpenAIProvider(Provider):
             "provider connectivity instead of a chat probe",
         )
 
+    @staticmethod
+    def _create_chat_model(**kwargs) -> ChatModelBase:
+        from .openai_chat_model_compat import OpenAIChatModelCompat
+
+        return OpenAIChatModelCompat(**kwargs)
+
     def _apply_thinking_config(self, model_id: str, effective: dict) -> None:
         """Serialize configured model defaults before request overrides."""
         info = self.resolve_model_info(model_id)
@@ -552,8 +558,6 @@ class OpenAIProvider(Provider):
         from agentscope.credential._openai import OpenAICredential
         from agentscope.model import OpenAIChatModel
 
-        from .openai_chat_model_compat import OpenAIChatModelCompat
-
         credential = OpenAICredential(
             id=f"qwenpaw-{self.id}",
             api_key=self.api_key,
@@ -577,23 +581,17 @@ class OpenAIProvider(Provider):
             merged_headers["X-DashScope-Cdpl"] = dashscope_meta
 
         gen_kwargs = self.get_effective_generate_kwargs(model_id)
-        max_tokens = gen_kwargs.pop("max_tokens", None)
-        if _uses_max_completion_tokens(model_id):
-            if max_tokens is not None:
-                gen_kwargs.setdefault(
-                    "max_completion_tokens",
-                    max_tokens,
-                )
-            max_tokens = None
+        # AgentScope unconditionally turns Parameters.max_tokens into
+        # max_completion_tokens. Keep output caps in the compatibility layer
+        # so it can normalize defaults and per-call overrides together.
         parameters = OpenAIChatModel.Parameters(
-            max_tokens=max_tokens,
             temperature=gen_kwargs.pop("temperature", None),
             top_p=gen_kwargs.pop("top_p", None),
         )
         disable_kwargs = self.get_agent_thinking_kwargs(model_id, "off")
         disable_kwargs.pop("disable_thinking", None)
 
-        return OpenAIChatModelCompat(
+        return self._create_chat_model(
             credential=credential,
             provider_id=self.id,
             disable_thinking_kwargs=disable_kwargs,

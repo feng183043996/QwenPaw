@@ -31,13 +31,27 @@ def bounded_dependency_environment(tmp_path, monkeypatch):
     return site
 
 
-@pytest.fixture(name="short_interrupt_timeout")
-def bounded_interrupt_timeout(monkeypatch):
-    """Exercise blocked lifecycle retries without the production 5s wait."""
-    from qwenpaw.plugins import activity
+@pytest.fixture
+def whisper_dependency_inventory(bounded_dependency_environment):
+    """Model installed Whisper metadata without downloading inference packages.
 
-    monkeypatch.setattr(activity, "INTERRUPT_TIMEOUT_SECONDS", 0.2)
-    return activity.INTERRUPT_TIMEOUT_SECONDS
+    Lifecycle tests still run main's real dependency admission. Recognition is
+    tested separately with a small model double, not an installed Torch stack.
+    """
+    for name, version in (("openai-whisper", "20231117"), ("torch", "2.0")):
+        metadata = bounded_dependency_environment / (
+            f"{name.replace('-', '_')}-{version}.dist-info"
+        )
+        metadata.mkdir()
+        (metadata / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+            encoding="utf-8",
+        )
+        (metadata / "RECORD").write_text(
+            f"{metadata.name}/METADATA,,\n{metadata.name}/RECORD,,\n",
+            encoding="utf-8",
+        )
+    return bounded_dependency_environment
 
 
 @pytest.fixture()

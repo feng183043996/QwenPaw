@@ -3,14 +3,15 @@
 
 from __future__ import annotations
 
-import csv
 import importlib.util
 import logging
 import os
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
+from packaging.markers import default_environment
+
+from pathlib import Path
 from typing import Callable
 
 from .execution_backend import (
@@ -31,8 +32,60 @@ from .module_isolation import (
     sweep_bare_tree_modules,
     unregister_namespace,
 )
+from .dependency_requirements import (
+    host_requirements,
+    resolve_optional_dependencies,
+)
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ReadAdmissionContext:
+    description: PluginDescription
+
+
+def _read_source_identity(description):
+    """Validate current declarations without hashing unused admission evidence."""
+    from .architecture import PluginManifest
+    from .dependency_gate import parse_requirements_file, manifest_requirements
+    from .execution.dependencies import dependency_error
+    import json
+
+    manifest_path = description.source_path / "plugin.json"
+    has_manifest = manifest_path.is_file()
+    if (
+        has_manifest
+        and PluginManifest.model_validate(
+            json.loads(manifest_path.read_text(encoding="utf-8")),
+        )
+        != description.manifest
+    ):
+        raise dependency_error("DEPENDENCY_ORIGIN_INVALID")
+    # Metadata-only audit descriptions have no source declarations to compare.
+    if description.requirements_path is not None or has_manifest:
+        file_requirements = []
+        if description.requirements_path is not None:
+            parsed = parse_requirements_file(description.requirements_path)
+            file_requirements = [
+                str(item) for item in parsed.requirements
+            ] + parsed.unsupported
+        current = tuple(
+            dict.fromkeys(
+                file_requirements
+                + manifest_requirements(
+                    description.manifest.model_dump(mode="json"),
+                )
+                + list(
+                    resolve_optional_dependencies(
+                        description.manifest.optional_dependencies,
+                        description.required_extras,
+                    ),
+                ),
+            ),
+        )
+        if current != description.requirements:
+            raise dependency_error("DEPENDENCY_ORIGIN_INVALID")
 
 
 class _EntryPointNotFoundError(FileNotFoundError):
@@ -41,52 +94,6 @@ class _EntryPointNotFoundError(FileNotFoundError):
 
 def _norm_realpath(path):
     return os.path.normcase(os.path.realpath(str(path)))
-
-
-def _relative_module_origins(origins, root):
-    relative = set()
-    for path in origins:
-        try:
-            relative.add(os.path.normcase(os.path.relpath(path, root)))
-        except ValueError:
-            # A different drive cannot belong to this root.
-            continue
-    return relative
-
-
-def _files_for_loaded_origins(
-    distribution,
-    origins,
-    *,
-    metadata_path=None,
-    record_reads=None,
-):
-    """Validate fresh RECORD rows, then stat only loaded-origin candidates."""
-    from .execution.dependencies import _read_record
-
-    record = _read_record(distribution, metadata_path, record_reads)
-    if not record:
-        return distribution.files
-    candidates = []
-    for row in csv.reader(record.splitlines()):
-        if not 1 <= len(row) <= 3:
-            raise ValueError("Invalid RECORD row")
-        if len(row) == 3 and row[2]:
-            int(row[2])
-        path = row[0]
-        # Keep anchor semantics for unusual paths without allocating a Path
-        # for every unrelated, ordinary relative RECORD entry.
-        if path.startswith("//") or "\\" in path or ":" in path:
-            path = str(PurePosixPath(path))
-        if os.path.normcase(os.path.normpath(path)) in origins:
-            candidates.append(PurePosixPath(path))
-    if sys.version_info < (3, 12):
-        return candidates
-    # Validate every row before checking candidates, and check all candidates
-    # so a later matching-origin error cannot be hidden by an earlier match.
-    return [
-        path for path in candidates if distribution.locate_file(path).exists()
-    ]
 
 
 def _host_paths(cwd):
@@ -107,118 +114,113 @@ def _host_dependency_state():
         if module is None:
             continue
         origin = module.__dict__.get("__file__")
+        locations = tuple(module.__dict__.get("__path__", ()))
+        if not isinstance(origin, str) and locations:
+            origin = locations[0]
         if isinstance(origin, str):
             loaded.append(
                 (
                     name,
-                    id(module),
+                    (module, locations),
                     os.path.join(cwd, origin),
                 ),
             )
     return paths, tuple(loaded)
 
 
-def _observe_host_dependencies(code_root, paths, loaded_origins):
-    """Read metadata and RECORD ownership using only detached origins."""
-    from importlib.metadata import PathDistribution
-    from .execution.dependencies import (
-        _provides_loaded_modules,
-        observe_dependencies,
-    )
-
-    embedded_owners = {}
-    record_reads = {}
-    snapshot = observe_dependencies(
-        {
-            "code_root": code_root,
-            "_audit_sites": paths,
-            "dependency_paths": (),
-        },
-        _embedded_owners=embedded_owners,
-        _record_reads=record_reads,
-    )
-    loaded = {name: Path(origin) for name, origin in loaded_origins}
-    resolved = {path: path.resolve() for path in set(loaded.values())}
-    origins = {*resolved, *resolved.values()}
-    relative_origins = {}
-    imported = {}
-    for name, row in snapshot.distributions.items():
-        root = Path(row["metadata_path"]).parent
-        distribution = PathDistribution(Path(row["metadata_path"]))
-        if root not in relative_origins:
-            relative_origins[root] = _relative_module_origins(origins, root)
-        files = _files_for_loaded_origins(
-            distribution,
-            relative_origins[root],
-            metadata_path=row["metadata_path"],
-            record_reads=record_reads,
+def _host_file_witness(origin, locations=()):
+    values = []
+    for value in dict.fromkeys((origin, *locations)):
+        path = Path(value)
+        while not path.exists() and path.parent != path:
+            path = path.parent
+        stat = path.stat()
+        values.append(
+            (
+                str(path.resolve()),
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+            ),
         )
-        if files is not None:
-            owned = {
-                os.path.normcase(os.path.normpath(item)) for item in files
-            }
-            if owned.intersection(relative_origins[root]):
-                imported[name] = row
-                embedded_roots = [
-                    Path(site).parent
-                    for site, owner in embedded_owners.items()
-                    if owner == row["metadata_path"]
-                ]
-                if embedded_roots:
-                    modules = {
-                        module_name
-                        for module_name, path in loaded.items()
-                        if module_name.split(".", 1)[0] not in row["top_level"]
-                        and any(
-                            resolved[path].is_relative_to(site)
-                            for site in embedded_roots
-                        )
-                        and owned.intersection(
-                            _relative_module_origins(
-                                (path, resolved[path]),
-                                root,
-                            ),
-                        )
-                    }
-                    if modules:
-                        imported[name] = {
-                            **row,
-                            "loaded_modules": tuple(sorted(modules)),
-                        }
+    return tuple(values)
+
+
+def _capture_host_module_facts(code_root, loaded, known):
+    from .dependency_usage import HostModuleFact
+
+    root = Path(code_root).resolve()
+    if len(loaded) > 16384:
+        raise ValueError("host module observation exceeds bound")
+    pending, facts = [], []
+    for name, identity, origin in loaded:
+        locations = tuple(map(str, identity[1]))
+        key = (name, id(identity[0]), origin, locations)
+        if key in known:
+            fact = known[key]
+            if fact is not None and not Path(
+                fact.file_witness[0][0],
+            ).is_relative_to(root):
+                facts.append(fact)
+        else:
+            pending.append((key, identity))
+    origins = tuple((key[0], key[2]) for key, _identity in pending)
+    resolved = {origin: Path(origin).resolve() for _name, origin in origins}
+    standard = _stdlib_modules(origins, resolved)
+    for key, identity in pending:
+        name, module_id, origin, locations = key
+        if name in standard:
+            known[key] = None
             continue
-        # Legacy metadata without a file inventory needs top-level origin
-        # evidence; RECORD ownership never uses this guess.
-        if any(
-            module_name.split(".", 1)[0] in row["top_level"]
-            and (
-                (
-                    resolved[path].parent == root
-                    and resolved[path].name.split(".", 1)[0]
-                    == module_name.split(".", 1)[0]
-                )
-                or resolved[path].is_relative_to(
-                    root / module_name.split(".", 1)[0],
-                )
-            )
-            for module_name, path in loaded.items()
+        if resolved[origin].is_relative_to(root):
+            continue
+        fact = HostModuleFact(
+            name,
+            module_id,
+            os.path.abspath(origin),
+            locations,
+            _host_file_witness(origin, locations),
+            namespace=not isinstance(
+                identity[0].__dict__.get("__file__"),
+                str,
+            ),
+        )
+        known[key] = fact
+        facts.append(fact)
+    return tuple(facts)
+
+
+def _stdlib_modules(loaded_origins, resolved):
+    """Recognize interpreter-owned sources, never merely standard names."""
+    from .execution.dependencies import _dependency_protection_roots
+
+    packages, standard, _ = _dependency_protection_roots()
+    package_parts = tuple(Path(site).parts for site in packages)
+    standard_parts = tuple(Path(site).parts for site in standard)
+    trusted = set()
+    for name, origin in loaded_origins:
+        top = name.split(".", 1)[0]
+        path = resolved[str(Path(origin))]
+        parts = path.parts
+        if path.drive:
+            # Canonical roots normalize the anchor, not directory spelling.
+            parts = (parts[0].lower(), *parts[1:])
+        if (
+            top not in sys.stdlib_module_names
+            or {"site-packages", "dist-packages"}.intersection(parts)
+            or any(parts[: len(site)] == site for site in package_parts)
         ):
-            imported[name] = row
-    embedded_modules = {
-        module
-        for row in imported.values()
-        for module in row.get("loaded_modules", ())
-    }
-    if embedded_modules:
-        # Preserve the public-provider baseline too: existing coexistence is
-        # stable, while later additions or replacement must require restart.
-        for name, row in snapshot.distributions.items():
-            if name not in imported and _provides_loaded_modules(
-                row,
-                embedded_modules,
-                record_reads=record_reads,
-            ):
-                imported[name] = row
-    return snapshot, imported
+            continue
+        if any(
+            len(parts) > len(site)
+            and parts[: len(site)] == site
+            and parts[len(site)].split(".", 1)[0] == top
+            for site in standard_parts
+        ):
+            trusted.add(name)
+    return trusted
 
 
 async def _probe_incoming(
@@ -289,10 +291,21 @@ class PythonBackend:
         from .dependency_gate import (
             manifest_requirements,
             parse_requirements_file,
+            ParsedRequirements,
         )
 
-        requirements_path = Path(source_path) / "requirements.txt"
-        parsed = parse_requirements_file(requirements_path)
+        # A descriptor's legacy requirements file belongs to its worker.
+        # Common Python registration has its own manifest dependencies.
+        requirements_path = (
+            None
+            if manifest.entry.descriptor
+            else Path(source_path) / "requirements.txt"
+        )
+        parsed = (
+            parse_requirements_file(requirements_path)
+            if requirements_path is not None
+            else ParsedRequirements()
+        )
         return PluginDescription(
             manifest,
             Path(source_path),
@@ -305,6 +318,21 @@ class PythonBackend:
                     + manifest_requirements(manifest.model_dump(mode="json")),
                 ),
             ),
+        )
+
+    def describe_requirements(self, source_path, manifest, requires):
+        """Select optional requirements without importing their consumers."""
+        description = self.describe(source_path, manifest)
+        optional = resolve_optional_dependencies(
+            manifest.optional_dependencies,
+            requires,
+        )
+        return replace(
+            description,
+            requirements=tuple(
+                dict.fromkeys((*description.requirements, *optional)),
+            ),
+            required_extras=tuple(requires),
         )
 
     @staticmethod
@@ -364,11 +392,29 @@ class PythonBackend:
         if owns_dependency_env:
             from .dependency_gate import SharedDependencyError
 
+            additional = (
+                host_requirements(description.manifest)
+                if allow_install
+                and getattr(
+                    description.manifest,
+                    "optional_dependencies",
+                    None,
+                )
+                else ()
+            )
+            requirements = (
+                description.requirements
+                if description.requirements_path is None
+                else None
+            )
+
             try:
                 decision = await self.services.ensure_dependencies(
                     description.source_path,
                     description.manifest.id,
                     allow_install=allow_install,
+                    requirements=requirements,
+                    additional_requirements=additional,
                 )
             except SharedDependencyError as exc:
                 if (
@@ -392,6 +438,19 @@ class PythonBackend:
 
                     raise SDKRestartRequiredError(decision.reason)
                 raise SharedDependencyError(decision)
+            for warning in decision.warnings:
+                logger.warning(
+                    "Plugin '%s': %s",
+                    description.manifest.id,
+                    warning,
+                )
+                instance = getattr(
+                    self.services,
+                    "get_instance",
+                    lambda _id: None,
+                )(description.manifest.id)
+                if instance is not None:
+                    instance.add_diagnostic(warning)
         if probe:
             entry = description.payload
             failed = await self.services.probe(
@@ -401,6 +460,110 @@ class PythonBackend:
             )
             if failed is not None:
                 raise RuntimeError("; ".join(failed.errors))
+        return None
+
+    async def admit_existing(
+        self,
+        description,
+        *,
+        usage,
+        token,
+        snapshot=None,
+    ):
+        """Admit a candidate closure without producing full audit evidence."""
+        from packaging.markers import default_environment
+        from ..utils.io_utils import run_sync_io
+        from .dependency_gate import (
+            _shared_observation,
+            SharedDependencyError,
+            GateDecision,
+        )
+        from .dependency_usage import DependencyEnvironment
+        from .execution.dependencies import (
+            read_dependency_inventory,
+        )
+
+        del snapshot
+        if not usage.has_declaration(token, plugin_id=description.manifest.id):
+            raise ValueError("DEPENDENCY_DECLARATION_MISMATCH")
+        prepared = await self.prepare_dependency_targets(description)
+        cwd = os.getcwd()
+        paths = _host_paths(cwd)
+        factory = getattr(self.services, "dependency_environment", None)
+        context = await run_sync_io(factory) if factory is not None else None
+        async with _shared_observation(prepared.targets):
+            prepared.validate()
+            try:
+                view, _ = await run_sync_io(
+                    read_dependency_inventory,
+                    description.source_path,
+                    paths,
+                    description.requirements,
+                )
+                await run_sync_io(_read_source_identity, description)
+            except Exception as exc:
+                code = getattr(
+                    exc,
+                    "reason_code",
+                    "DEPENDENCY_PLAN_UNVERIFIED",
+                )
+                if isinstance(exc, SharedDependencyError):
+                    raise
+                raise SharedDependencyError(
+                    GateDecision(
+                        False,
+                        False,
+                        missing=(
+                            [str(exc)]
+                            if code == "DEPENDENCY_UNSATISFIED"
+                            else []
+                        ),
+                        reason=f"{code}: {description.manifest.id}: {exc}",
+                        reason_code=code,
+                    ),
+                ) from exc
+            prepared.validate()
+            for warning in view.warnings:
+                logger.warning(
+                    "Plugin '%s': %s",
+                    description.manifest.id,
+                    warning,
+                )
+                get_instance = getattr(self.services, "get_instance", None)
+                instance = (
+                    get_instance(description.manifest.id)
+                    if get_instance
+                    else None
+                )
+                if instance is not None:
+                    instance.add_diagnostic(warning)
+            environment = DependencyEnvironment(
+                os.path.abspath(sys.executable),
+                view.dependency_sites,
+                dict(default_environment()),
+            )
+            if context is not None and context.runtime_identity is not None:
+                identity = context.runtime_identity
+                expected = {
+                    "python_version": ".".join(map(str, identity["version"])),
+                    "implementation_name": identity["implementation"],
+                    "sys_platform": identity["sys_platform"],
+                    "platform_system": identity["system"],
+                    "platform_machine": identity["machine"],
+                }
+                if any(
+                    environment.marker_environment.get(key) != value
+                    for key, value in expected.items()
+                ):
+                    raise ValueError("CHANNEL_RUNTIME_IDENTITY_MISMATCH")
+            usage.admit_read(
+                token,
+                environment,
+                description=description,
+                context=_ReadAdmissionContext(
+                    description,
+                ),
+            )
         return None
 
     async def audit_dependencies(
@@ -413,7 +576,7 @@ class PythonBackend:
         """Read this host's metadata without importing candidate modules."""
         from ..utils.io_utils import run_sync_io
         from .execution.dependencies import observe_dependencies
-        from .install_lock import environment_observation
+        from .install_lock import environment_observation, observation_inputs
 
         factory = getattr(self.services, "dependency_environment", None)
         if context is None and factory is not None:
@@ -437,7 +600,10 @@ class PythonBackend:
                         ),
                         "_audit_sites": paths,
                         "dependency_paths": (),
+                        "_requirements": description.requirements,
+                        "_reuse_ambiguous": True,
                     },
+                    _inventory=observation_inputs(),
                 )
                 if validate is not None:
                     validate()
@@ -488,81 +654,121 @@ class PythonBackend:
         """Python activation has no additional execution gate."""
 
     @staticmethod
+    async def reconcile_host_observations(usage):
+        """Settle detached tails without replacing their first file witnesses."""
+        from .dependency_usage import DependencyEnvironment
+        from .install_lock import environment_observation
+
+        for token, progress in usage.pending_host_observations():
+            try:
+                async with environment_observation(progress.roots):
+                    valid = _host_paths(os.getcwd()) == progress.paths and all(
+                        _host_file_witness(fact.origin, fact.locations)
+                        == fact.file_witness
+                        for fact in progress.facts
+                    )
+                    usage.finish_host_module_observation(
+                        token,
+                        progress,
+                        (
+                            DependencyEnvironment(
+                                os.path.abspath(sys.executable),
+                                progress.roots,
+                                dict(default_environment()),
+                            )
+                            if valid
+                            else None
+                        ),
+                    )
+            except Exception:
+                usage.finish_host_module_observation(token, progress, None)
+
+    @staticmethod
     async def observe_host_dependencies(description, usage, token):
-        """Capture imported distribution origins at lifecycle boundaries."""
+        """Capture append-only module facts; ownership is a write-time concern."""
         from ..utils.io_utils import run_async_to_completion, run_sync_io
+        from .dependency_usage import DependencyEnvironment, HostModuleProgress
         from .execution.dependencies import dependency_sites
         from .install_lock import environment_observation
 
-        plugin_id = description.manifest.id
-
-        def valid():
-            return usage.has_declaration(token, plugin_id=plugin_id)
-
-        def unknown():
-            if valid():
-                usage.observe_host(token, None)
+        declaration = usage.declaration(token)
+        publish_unknown = usage.host_observer(
+            token,
+            plugin_id=description.manifest.id,
+        )
+        if declaration is None or publish_unknown is None:
+            return
+        known = getattr(usage, "_host_module_facts", None)
+        if known is None:
+            known = usage._host_module_facts = {}
 
         async def observe():
-            if not valid():
-                return
+            await PythonBackend.reconcile_host_observations(usage)
+            captured = _host_dependency_state()
+            paths = captured[0]
+            roots = await run_sync_io(dependency_sites, paths)
+            environment = DependencyEnvironment(
+                os.path.abspath(sys.executable),
+                roots,
+                dict(default_environment()),
+            )
             try:
-                for attempt in range(2):
-                    paths, loaded = _host_dependency_state()
-                    code_root = os.path.join(
-                        os.getcwd(),
-                        description.source_path,
-                    )
-                    roots = await run_sync_io(dependency_sites, paths)
-                    async with environment_observation(roots):
-                        if not valid():
-                            return
-                        try:
-                            snapshot, imported = await run_sync_io(
-                                _observe_host_dependencies,
-                                code_root,
-                                paths,
-                                tuple(
-                                    (name, origin)
-                                    for name, _, origin in loaded
-                                ),
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Host dependency evidence unavailable",
-                                exc_info=True,
-                            )
-                            unknown()
-                            return
-                        fresh = _host_dependency_state() == (paths, loaded)
-                        covered = (
-                            snapshot.dependency_sites is not None
-                            and set(snapshot.dependency_sites) <= set(roots)
+                async with environment_observation(roots):
+                    for attempt in range(2):
+                        facts = await run_sync_io(
+                            _capture_host_module_facts,
+                            description.source_path,
+                            captured[1],
+                            known,
                         )
-                        if fresh and covered:
-                            if valid():
-                                usage.refine(
-                                    token,
-                                    snapshot,
-                                    plugin_id=plugin_id,
-                                )
-                                if imported:
-                                    usage.observe_host(
-                                        token,
-                                        replace(
-                                            snapshot,
-                                            distributions=imported,
-                                        ),
-                                    )
+                        usage.record_host_modules(
+                            token,
+                            facts,
+                            environment,
+                            declaration=declaration,
+                        )
+                        after = _host_dependency_state()
+                        if after[0] != paths:
+                            raise ValueError(
+                                "host observation identity changed",
+                            )
+                        before = {
+                            (name, id(identity[0]), origin, tuple(identity[1]))
+                            for name, identity, origin in captured[1]
+                        }
+                        tail = tuple(
+                            row
+                            for row in after[1]
+                            if (
+                                row[0],
+                                id(row[1][0]),
+                                row[2],
+                                tuple(row[1][1]),
+                            )
+                            not in before
+                        )
+                        if not tail:
                             return
-                        if attempt == 1:
-                            unknown()
-            except Exception:
-                logger.debug(
-                    "Host dependency evidence unavailable",
-                    exc_info=True,
+                        captured = (paths, tail)
+                    # The tail is detached before yielding. Its first file witness
+                    # survives cancellation, removal and a subsequent disk upgrade.
+                    facts = _capture_host_module_facts(
+                        description.source_path,
+                        tail,
+                        known,
+                    )
+                    if facts:
+                        usage.defer_host_observation(
+                            token,
+                            HostModuleProgress(paths, roots, facts),
+                        )
+            except Exception as error:
+                logger.info(
+                    "Host module observation plugin=%s reason=%s",
+                    description.manifest.id,
+                    error,
                 )
-                unknown()
+                publish_unknown(None)
 
         await run_async_to_completion(observe())
 

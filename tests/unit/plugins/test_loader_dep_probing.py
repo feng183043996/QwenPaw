@@ -12,11 +12,332 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+import logging
 import subprocess
+import sys
 
 import pytest
 
 from qwenpaw.plugins.loader import PluginLoader
+from qwenpaw.plugins.execution.dependencies import canonical_environment_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "complete",
+        "damaged",
+        "partial",
+        "cold",
+        "tampered",
+        "rollback",
+        "busy",
+        "missing_dependency",
+        "maintenance",
+        "no_bootstrap",
+        "runtime_changed",
+        "runtime_boot",
+        "legacy",
+    ],
+)
+async def test_interrupted_additions_require_verified_recovery(
+    tmp_path,
+    monkeypatch,
+    outcome,
+):
+    import asyncio
+    import json
+    import os
+    from packaging.tags import sys_tags
+    from qwenpaw.plugins import dependency_maintenance as maintenance
+    from qwenpaw.plugins.dependency_gate import _publish_additions
+
+    monkeypatch.setattr(maintenance, "_STATE_ROOT", tmp_path / "state")
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    (site / "unrelated.txt").write_text("keep")
+    files = {
+        "sample.py": b"VALUE = 42\n",
+        "sample-1.0.dist-info/METADATA": b"Name: sample\nVersion: 1.0\n",
+        "sample-1.0.dist-info/RECORD": b"sample.py,,\n",
+    }
+    context = {
+        "plugin_id": "sample-plugin",
+        "python_executable": sys.executable,
+        "support_root": str(Path(__file__).resolve().parents[3] / "src"),
+        "sites": list(dict.fromkeys([str(site), *sys.path])),
+        "requirements": ["sample==1.0"],
+        "providers": {"sample": str(site / "sample-1.0.dist-info")},
+        "interpreter": {
+            "executable": sys.executable,
+            "prefix": sys.prefix,
+            "supported_tags": [str(tag) for tag in sys_tags()],
+        },
+    }
+    if outcome == "runtime_changed":
+        context["interpreter"]["prefix"] += "/old-runtime"
+    if outcome == "missing_dependency":
+        context["requirements"].append("absent-recovery-dependency>=1")
+    if outcome == "no_bootstrap":
+        host_package = Path(context["support_root"]) / "qwenpaw"
+        support = tmp_path / "support"
+        package = support / "qwenpaw/plugins"
+        package.mkdir(parents=True)
+        (package.parent / "__init__.py").write_text(
+            "raise AssertionError('Recovery must not restart host bootstrap')\n",
+        )
+        (package / "__init__.py").write_text(
+            "from qwenpaw import __path__ as host_path\n"
+            f"host_path.append({str(host_package)!r})\n"
+            f"__path__ = {[str(host_package / 'plugins')]!r}\n",
+            encoding="utf-8",
+        )
+        context["support_root"] = str(support)
+
+    async def audit():
+        raise TimeoutError("post-publication verification timed out")
+
+    async def evaluate(_snapshot):
+        raise AssertionError("The failed audit must not reach evaluation")
+
+    with pytest.raises(TimeoutError):
+        await _publish_additions(
+            audit,
+            evaluate,
+            site,
+            files,
+            recovery=context,
+        )
+    from qwenpaw.plugins.dependency_recovery import recover_additions
+
+    marker = maintenance.repair_marker(site)
+    assert (
+        marker.exists()
+        and (site / "sample.py").read_bytes() == files["sample.py"]
+    )
+    operation_path = next(
+        (tmp_path / "state/additions").glob("*/operation.json"),
+    )
+    operation = json.loads(operation_path.read_text())
+    assert operation["phase"] == "verification_failed"
+    assert operation["error"]["type"] == "TimeoutError"
+    if outcome == "damaged":
+        (site / "sample.py").write_bytes(b"changed by another operation\n")
+    elif outcome in {"partial", "rollback"}:
+        (site / "sample.py").unlink()
+    elif outcome == "tampered":
+        operation["plan"]["requirements"] = []
+        operation_path.write_text(json.dumps(operation))
+    elif outcome == "legacy":
+        marker.write_text("Dependency verification failed; repair required.\n")
+    before = {p: p.read_bytes() for p in site.rglob("*") if p.is_file()}
+    if outcome in {"cold", "rollback"}:
+        environment = dict(os.environ)
+        environment["QWENPAW_DEPENDENCY_STATE_DIR"] = str(tmp_path / "state")
+        if outcome == "cold":
+            command = [
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys,json;sys.path[:0]=json.loads(sys.argv[1]);"
+                "import qwenpaw;print('COLD_IMPORT_OK')",
+                json.dumps([context["support_root"], *context["sites"]]),
+            ]
+        else:
+            command = [
+                sys.executable,
+                "-I",
+                "-S",
+                str(operation_path.parent / "worker/dependency_recovery.py"),
+                str(site),
+                "--rollback",
+            ]
+        result = await asyncio.to_thread(
+            subprocess.run,
+            command,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert not marker.exists()
+        if outcome == "rollback":
+            assert list(site.iterdir()) == [site / "unrelated.txt"]
+            return
+        assert "COLD_IMPORT_OK" in result.stdout
+    elif outcome == "runtime_boot":
+        from qwenpaw.__version__ import __version__
+        from qwenpaw.plugins.channel_adapter import ChannelRuntimeSettings
+        from qwenpaw.plugins.registry import PluginRegistry
+
+        monkeypatch.setattr(PluginRegistry, "_instance", None)
+        try:
+            await PluginLoader.create(
+                [tmp_path / "plugins"],
+                channel_runtime=ChannelRuntimeSettings(
+                    python_executable=sys.executable,
+                    support_root=Path(context["support_root"]),
+                    qwenpaw_version=__version__,
+                    dependency_paths=(site,),
+                ),
+            )
+            assert not marker.exists()
+        finally:
+            lease = maintenance._READERS.pop(
+                str(maintenance.canonical(site)),
+                None,
+            )
+            if lease is not None:
+                os.close(lease[0])
+                lease[1].unlink(missing_ok=True)
+    elif outcome in {"complete", "no_bootstrap"}:
+        await asyncio.to_thread(recover_additions, (site,))
+        assert not marker.exists()
+        maintenance.check_admission(site)
+    elif outcome == "maintenance":
+        maintenance.marker(site).write_text(
+            json.dumps(
+                {
+                    "id": "another-operation",
+                    "token_hash": "unrelated",
+                },
+            ),
+        )
+        plan = operation["plan"]
+        token = maintenance.capability_context.set(
+            plan["id"] + ":" + plan["capability"],
+        )
+        try:
+            assert not maintenance.authorized(site)
+            with pytest.raises(
+                RuntimeError,
+                match="DEPENDENCY_MAINTENANCE_REQUIRED",
+            ):
+                maintenance.check_admission(site)
+        finally:
+            maintenance.capability_context.reset(token)
+        assert marker.exists()
+    elif outcome == "busy":
+        with maintenance.file_lock(maintenance._gate(site)):
+            with pytest.raises(
+                RuntimeError,
+                match="DEPENDENCY_ENVIRONMENT_BUSY",
+            ):
+                recover_additions((site,), timeout=0)
+        assert marker.exists()
+    else:
+        with pytest.raises(RuntimeError, match="DEPENDENCY_REPAIR_REQUIRED"):
+            recover_additions((site,))
+        assert marker.exists()
+    assert {
+        p: p.read_bytes() for p in site.rglob("*") if p.is_file()
+    } == before
+
+
+@pytest.mark.asyncio
+async def test_additions_record_failure_does_not_poison_environment(
+    tmp_path,
+    monkeypatch,
+):
+    from qwenpaw.plugins import dependency_maintenance as maintenance
+    from qwenpaw.plugins import dependency_recovery
+    from qwenpaw.plugins.dependency_gate import (
+        _publish_additions,
+        SharedDependencyError,
+    )
+
+    monkeypatch.setattr(maintenance, "_STATE_ROOT", tmp_path / "state")
+    site = tmp_path / "site"
+    site.mkdir()
+
+    def unavailable(*args):
+        raise OSError("Cannot retain recovery evidence")
+
+    monkeypatch.setattr(dependency_recovery, "begin_additions", unavailable)
+    with pytest.raises(SharedDependencyError):
+        await _publish_additions(
+            None,
+            None,
+            site,
+            {"new.py": b"new"},
+            recovery={},
+        )
+    assert not maintenance.repair_marker(site).exists()
+    assert list(site.iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["already-installed", "unrelated", "retired-root"],
+)
+async def test_additions_recheck_current_dependency_state(tmp_path, change):
+    from dataclasses import replace
+    from packaging.markers import default_environment
+    from qwenpaw.plugins.dependency_gate import prepare_shared_dependencies
+    from qwenpaw.plugins.execution.dependencies import DependencySnapshot
+
+    site = tmp_path / "site"
+    site.mkdir()
+    required = tmp_path / "requirements.txt"
+    required.write_text("needed>=1\n")
+    rows = {}
+    for name in ("needed", "unrelated"):
+        info = site / f"{name}-1.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
+        (info / "RECORD").write_text(
+            f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n",
+        )
+        rows[name] = {
+            "version": "1.0",
+            "metadata_path": str(info),
+            "requires_dist": (),
+            "top_level": (),
+        }
+    before = DependencySnapshot(
+        sys.executable,
+        sys.prefix,
+        (str(site),),
+        default_environment(),
+        ("py3-none-any",),
+        {} if change == "already-installed" else {"needed": rows["needed"]},
+        (str(site),),
+    )
+    fresh = replace(before, distributions=rows)
+
+    async def audit(_spec):
+        return SimpleNamespace(snapshot=fresh)
+
+    uses = ()
+    if change == "retired-root":
+        uses = (
+            SimpleNamespace(
+                read_admitted=True,
+                environment=SimpleNamespace(
+                    sites=(str(site), str(tmp_path / "retired-search-root")),
+                ),
+                origin="declaration",
+                snapshot=None,
+            ),
+        )
+    usage = SimpleNamespace(
+        snapshot=lambda *args, **kwargs: SimpleNamespace(uses=uses),
+    )
+    result = await prepare_shared_dependencies(
+        SimpleNamespace(audit=audit),
+        None,
+        plugin_id="requester",
+        requirements_file=required,
+        usage_registry=usage,
+        install_target=site,
+        expected_snapshot=None if change == "retired-root" else before,
+    )
+    assert result.distributions == fresh.distributions
+
 
 # ---------------------------------------------------------------------------
 # _is_requirement_satisfied
@@ -210,6 +531,92 @@ async def test_old_installer_cannot_acquire_dependency_wheels(
 
 
 @pytest.mark.asyncio
+async def test_dependency_failure_logs_bounded_redacted_pip_tail(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    from qwenpaw.plugins.dependency_gate import SharedDependencyError
+
+    loader = PluginLoader([tmp_path])
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("sample-sdk==1\n", encoding="utf-8")
+    output = (
+        "discarded-prefix\n"
+        + ("x" * 2000 + "\n") * 20
+        + "https://private-user:private-password@example.test/simple"
+        "?token=private-query\nAuthorization: Bearer private-auth\n"
+        "PIP_INDEX_URL=https://private-user:private-password@example.test/"
+        "?token=private-config\nresolver-tail-marker\n"
+    )
+    fake_pip_script = tmp_path / "fake_pip.py"
+    fake_pip_script.write_text(
+        f"print({output!r}); raise SystemExit(23)",
+        encoding="utf-8",
+    )
+    popen = subprocess.Popen
+    runner = loader._run_subprocess_with_streaming_log
+    results = []
+
+    def fake_pip(_command, **kwargs):
+        return popen(
+            [sys.executable, str(fake_pip_script)],
+            **kwargs,
+        )
+
+    def run(command, **kwargs):
+        result = runner(command, **kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(subprocess, "Popen", fake_pip)
+    monkeypatch.setattr(
+        "qwenpaw.plugins.loader.require_pip",
+        lambda *a, **k: True,
+    )
+    monkeypatch.setattr(loader, "_run_subprocess_with_streaming_log", run)
+    caplog.set_level(logging.INFO)
+    with pytest.raises(SharedDependencyError) as caught:
+        await loader._acquire_dependency_wheels(
+            SimpleNamespace(),
+            SimpleNamespace(
+                python_executable=sys.executable,
+                code_root=tmp_path,
+            ),
+            SimpleNamespace(distributions={}, marker_environment={}),
+            tmp_path / "site",
+            "diagnostic-plugin",
+            requirements,
+        )
+    assert caught.value.decision.reason_code == "DEPENDENCY_CONFLICT"
+    assert str(caught.value) == (
+        "Plugin requirements cannot be resolved for the selected Python environment."
+    )
+    assert len(results) == 2
+    assert all(
+        isinstance(result, subprocess.CompletedProcess) for result in results
+    )
+    assert all(
+        result.returncode == 23 and result.stderr == "" for result in results
+    )
+    assert "diagnostic-plugin" in caplog.text
+    assert "pip" in caplog.text.lower() and "23" in caplog.text
+    assert "solver" in caplog.text.lower()
+    assert "resolver-tail-marker" in caplog.text
+    assert "discarded-prefix" not in caplog.text
+    assert max(len(line) for line in caplog.text.splitlines()) <= 1200
+    assert len(caplog.text.encode()) < 2 * 16 * 1024 + 4096
+    for secret in (
+        "private-user",
+        "private-password",
+        "private-query",
+        "private-auth",
+        "private-config",
+    ):
+        assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_controlled_wheels_use_certifi_floor_without_editing_source(
     tmp_path,
     monkeypatch,
@@ -299,7 +706,7 @@ async def test_certifi_floor_refuses_old_immutable_provider_before_download(
         side_effect=RuntimeError("protected certifi needs desktop update"),
     )
     context = SimpleNamespace(
-        immutable_providers=lambda: {"certifi": certifi},
+        immutable_providers=lambda *_args, **_kwargs: {"certifi": certifi},
         refuse_immutable_provider=refuse,
     )
     resolver, guard = Mock(), Mock()
@@ -336,7 +743,7 @@ async def test_immutable_installer_without_pip_never_runs_ensurepip(
     resolver = Mock()
     guard = Mock(return_value=False)
     context = SimpleNamespace(
-        immutable_providers=lambda: {},
+        immutable_providers=lambda *_args, **_kwargs: {},
         runtime_identity={"protocol": 1},
     )
     monkeypatch.setattr(loader, "_run_subprocess_with_streaming_log", resolver)
@@ -503,10 +910,12 @@ async def test_preparation_and_admission_keep_only_required_real_audits(
     import sys
     from qwenpaw.plugins.dependency_gate import GateDecision
     from qwenpaw.plugins.dependency_usage import (
-        DependencyDeclaration,
         DependencyUsageRegistry,
     )
-    from qwenpaw.plugins.execution_backend import BackendBinding
+    from qwenpaw.plugins.execution_backend import (
+        BackendBinding,
+        PluginDescription,
+    )
     from qwenpaw.plugins.lifecycle import PluginLifecycle
     from qwenpaw.plugins.ownership import RuntimeOwners
     from qwenpaw.plugins.python_backend import PythonBackend
@@ -531,30 +940,36 @@ async def test_preparation_and_admission_keep_only_required_real_audits(
         return GateDecision(False, True)
 
     backend = PythonBackend(SimpleNamespace(ensure_dependencies=ensure))
-    description = SimpleNamespace(
-        manifest=SimpleNamespace(id="audit-count", sdk=None),
-        source_path=source,
-        payload=None,
+    description = PluginDescription(
+        SimpleNamespace(id="audit-count", sdk=None),
+        source,
+        None,
+        None,
+        source_identity="source",
         requirements=(),
     )
     binding = BackendBinding(backend, description)
     usage = DependencyUsageRegistry(RuntimeOwners())
-    loader = SimpleNamespace(registry=SimpleNamespace(dependency_usage=usage))
+    loader = PluginLoader.__new__(PluginLoader)
+    loader.registry = SimpleNamespace(dependency_usage=usage)
     lifecycle = PluginLifecycle(loader)
     real_audit, audits = backend.audit_dependencies, []
-    calls = []
+    real_targets = backend.prepare_dependency_targets
 
     async def counted(*args, **kwargs):
-        if case == "changed" and not calls:
-            # Keep the captured search path identity stable while a previously
-            # absent root becomes visible after lock hints were selected.
-            dormant.rename(added)
-        calls.append(True)
         observed = await real_audit(*args, **kwargs)
         audits.append(observed)
         return observed
 
+    async def targets(*args, **kwargs):
+        prepared = await real_targets(*args, **kwargs)
+        if case == "changed":
+            dormant.rename(added)
+            sys.path.append(str(tmp_path / "new-search-root"))
+        return prepared
+
     monkeypatch.setattr(backend, "audit_dependencies", counted)
+    monkeypatch.setattr(backend, "prepare_dependency_targets", targets)
     if case == "preflight_invalid":
         from qwenpaw.plugins.dependency_maintenance import repair_marker
 
@@ -568,28 +983,235 @@ async def test_preparation_and_admission_keep_only_required_real_audits(
                 probe=False,
                 owns_dependency_env=False,
             )
-        assert len(calls) == 1
+        assert audits == []
         return
     prepared = await lifecycle.prepare_backend(
         binding,
         allow_install=False,
         probe=False,
     )
-    assert calls == []
-    token = usage.declare(DependencyDeclaration("audit-count", None, (), None))
-    admitted = await PluginLoader._admit_dependencies(
-        loader,
-        binding,
-        token,
-        prepared,
+    assert audits == []
+    token = usage.declare(description.dependency_declaration())
+    if case == "changed":
+        with pytest.raises(
+            RuntimeError,
+            match="DEPENDENCY_ENVIRONMENT_IDENTITY_CHANGED",
+        ):
+            await PluginLoader._admit_dependencies(
+                loader,
+                binding,
+                token,
+                prepared,
+            )
+        assert usage.snapshot().uses[0].environment is None
+    else:
+        assert (
+            await PluginLoader._admit_dependencies(
+                loader,
+                binding,
+                token,
+                prepared,
+            )
+            is None
+        )
+        use = usage.snapshot().uses[0]
+        assert str(canonical_environment_path(site)) in use.environment.sites
+        assert use.snapshot is None
+    assert audits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "empty",
+        "satisfied",
+        "missing",
+        "missing_package",
+        "transitive",
+        "repair",
+        "stale",
+        "duplicate",
+        "bad_record",
+    ],
+)
+async def test_existing_dependency_read_admission_keeps_safety_boundaries(
+    tmp_path,
+    monkeypatch,
+    case,
+):
+    import sys
+    from qwenpaw.plugins.dependency_gate import SharedDependencyError
+    from qwenpaw.plugins.dependency_usage import (
+        DependencyUsageRegistry,
     )
-    assert len(calls) == (2 if case == "changed" else 1)
-    # A newly visible root rejects the stale lock scope before scanning;
-    # only the retry can produce the complete admitted evidence.
-    assert audits == [admitted]
-    assert set(admitted.distributions) == (
-        {"initial", "added"} if case == "changed" else {"initial"}
+    from qwenpaw.plugins.ownership import RuntimeKey, RuntimeOwners
+    from qwenpaw.plugins.execution_backend import PluginDescription
+    from qwenpaw.plugins.python_backend import PythonBackend
+
+    site, source = tmp_path / "site", tmp_path / "plugin"
+    site.mkdir()
+    source.mkdir()
+    info = site / "sample-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: sample\nVersion: 1.0\n")
+    (info / "RECORD").write_text("sample.py,,\n")
+    (site / "sample.py").write_text("VALUE = 1\n")
+    if case == "transitive":
+        (info / "METADATA").write_text(
+            "Name: sample\nVersion: 1.0\nRequires-Dist: child>=2\n",
+        )
+    if case == "duplicate":
+        duplicate = site / "sample-1.1.dist-info"
+        duplicate.mkdir()
+        (duplicate / "METADATA").write_text("Name: sample\nVersion: 1.1\n")
+        (duplicate / "RECORD").write_text("other_sample.py,,\n")
+        (site / "other_sample.py").write_text("VALUE = 2\n")
+    if case == "bad_record":
+        (info / "RECORD").write_text("sample.py,,not-a-size\n")
+    monkeypatch.setattr(sys, "path", [str(site)])
+    requirements = (
+        ("sample>=2",)
+        if case == "missing"
+        else (
+            ("sample>=1",) if case not in {"empty", "repair", "stale"} else ()
+        )
     )
+    if case == "missing_package":
+        requirements = ("absent>=1",)
+    description = PluginDescription(
+        SimpleNamespace(id="read-consumer", sdk=None),
+        source,
+        None,
+        None,
+        source_identity="source",
+        requirements=requirements,
+    )
+    owners = RuntimeOwners()
+    usage = DependencyUsageRegistry(owners)
+    declaration = description.dependency_declaration()
+    token = usage.declare(declaration)
+    replacement = None
+    if case == "stale":
+        usage.withdraw(token)
+        replacement = usage.declare(declaration)
+    if case == "repair":
+        from qwenpaw.plugins.dependency_maintenance import repair_marker
+
+        marker = repair_marker(site)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("repair required")
+    backend = PythonBackend(SimpleNamespace())
+    audited = []
+    real_audit = backend.audit_dependencies
+
+    async def audit(*args, **kwargs):
+        audited.append(True)
+        return await real_audit(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "audit_dependencies", audit)
+    before = {
+        p.relative_to(site): p.read_bytes()
+        for p in site.rglob("*")
+        if p.is_file()
+    }
+    if case in {
+        "missing_package",
+        "transitive",
+        "repair",
+        "stale",
+    }:
+        if case == "stale":
+            with pytest.raises(
+                ValueError,
+                match="DEPENDENCY_DECLARATION_MISMATCH",
+            ):
+                await backend.admit_existing(
+                    description,
+                    usage=usage,
+                    token=token,
+                )
+        else:
+            with pytest.raises(SharedDependencyError) as rejected:
+                await backend.admit_existing(
+                    description,
+                    usage=usage,
+                    token=token,
+                )
+            assert (
+                rejected.value.decision.reason_code
+                in {
+                    "missing": {"DEPENDENCY_UNSATISFIED"},
+                    "missing_package": {"DEPENDENCY_UNSATISFIED"},
+                    "transitive": {"DEPENDENCY_UNSATISFIED"},
+                    "repair": {"DEPENDENCY_REPAIR_REQUIRED"},
+                    "duplicate": {"DEPENDENCY_ENVIRONMENT_AMBIGUOUS"},
+                    "bad_record": {
+                        "DEPENDENCY_METADATA_INVALID",
+                        "DEPENDENCY_PLAN_UNVERIFIED",
+                    },
+                }[case]
+            )
+            if case in {"missing", "missing_package", "transitive"}:
+                failed_requirement = {
+                    "missing": "sample>=2",
+                    "missing_package": "absent>=1",
+                    "transitive": "child>=2",
+                }[case]
+                assert str(rejected.value).startswith(
+                    "DEPENDENCY_UNSATISFIED: read-consumer: "
+                    f"{failed_requirement}",
+                )
+                assert rejected.value.decision.missing == [failed_requirement]
+        if replacement is not None:
+            assert usage.has_declaration(replacement)
+        assert all(
+            use.snapshot is None and use.environment is None
+            for use in usage.snapshot().uses
+        )
+    else:
+        assert (
+            await backend.admit_existing(description, usage=usage, token=token)
+            is None
+        )
+        if case in {"missing", "duplicate"}:
+            from qwenpaw.plugins.execution.dependencies import (
+                read_dependency_inventory,
+            )
+
+            view, _ = read_dependency_inventory(
+                source,
+                (str(site),),
+                requirements,
+            )
+            assert view.warnings
+        uses = usage.snapshot().uses
+        assert len(uses) == 1
+        assert uses[0].environment is not None
+        assert (
+            str(canonical_environment_path(site)) in uses[0].environment.sites
+        )
+        assert uses[0].snapshot is None
+        assert audited == []
+        lease = owners.reserve(
+            "read-consumer",
+            RuntimeKey("plugin", "read-consumer", "test"),
+            source,
+            instance_id="first",
+        )
+        usage.bind(lease, token)
+        runtime = next(
+            use for use in usage.snapshot().uses if use.origin == "runtime"
+        )
+        assert runtime.active and runtime.environment == uses[0].environment
+        assert runtime.snapshot is None
+        assert usage.capture_admissions((lease,))[lease] is token
+    assert audited == []
+    assert {
+        p.relative_to(site): p.read_bytes()
+        for p in site.rglob("*")
+        if p.is_file()
+    } == before
 
 
 @pytest.fixture
@@ -611,62 +1233,557 @@ def controlled_import_snapshot(monkeypatch):
     )
 
 
+def test_dependency_sites_classify_batch_once(tmp_path, monkeypatch):
+    from collections import Counter
+    from pathlib import PureWindowsPath
+    from qwenpaw.plugins.execution import dependencies as deps
+
+    standard = tmp_path / "stdlib"
+    package = standard / "site-packages"
+    roots = [package / "sdk", standard / "encodings", tmp_path / "overlay"]
+    for path in roots:
+        path.mkdir(parents=True)
+    monkeypatch.setattr(
+        deps.sysconfig,
+        "get_path",
+        lambda name: str(
+            package if name in {"purelib", "platlib"} else standard,
+        ),
+    )
+    monkeypatch.setattr(deps.sysconfig, "get_config_var", lambda name: None)
+    canonical, calls = deps.canonical_environment_path, Counter()
+
+    def counted(path):
+        calls[str(path)] += 1
+        return canonical(path)
+
+    monkeypatch.setattr(deps, "canonical_environment_path", counted)
+    assert deps.dependency_sites(roots * 3, explicit=roots) == (
+        str(canonical(roots[0])),
+        str(canonical(roots[2])),
+    )
+    assert calls[str(standard)] == calls[str(package)] == 1
+    assert all(calls[str(path)] == 1 for path in roots)
+    assert deps.protected_dependency_target(roots[1])
+    assert not deps.protected_dependency_target(roots[0])
+    monkeypatch.setattr(deps, "Path", PureWindowsPath)
+    package = PureWindowsPath("C:/Python/Lib/site-packages")
+    protection = ({str(package)}, {str(package.parent)}, set())
+    assert not deps._protected_dependency_target(package / "sdk", protection)
+    assert deps._protected_dependency_target(
+        PureWindowsPath("C:/Python/Lib/SITE-PACKAGES/sdk"),
+        protection,
+    )
+
+    class WindowsDirectory(PureWindowsPath):
+        def is_dir(self):
+            return True
+
+        def resolve(self):
+            return self
+
+    monkeypatch.setattr(deps, "Path", WindowsDirectory)
+    monkeypatch.setattr(deps, "canonical_environment_path", WindowsDirectory)
+    distinct = [
+        WindowsDirectory(f"C:/external/{name}") for name in ("sdk", "SDK")
+    ]
+    assert deps.dependency_sites(distinct) == tuple(map(str, distinct))
+
+    from qwenpaw.plugins import python_backend as backend
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "Path", PureWindowsPath)
+        patch.setattr(
+            deps,
+            "_dependency_protection_roots",
+            lambda: (
+                {"c:/Python/Lib/site-packages"},
+                {"c:/Python/Lib"},
+                set(),
+            ),
+        )
+        for directory, expected in (("lib", set()), ("Lib", {"json"})):
+            origin = str(
+                PureWindowsPath(f"C:/Python/{directory}/json/__init__.py"),
+            )
+            assert (
+                backend._stdlib_modules(
+                    (("json", origin),),
+                    {origin: PureWindowsPath(origin)},
+                )
+                == expected
+            )
+
+
+@pytest.mark.asyncio
+async def test_host_observation_reuses_only_scoped_raw_inputs(
+    tmp_path,
+    monkeypatch,
+):
+    from collections import Counter
+    from importlib.metadata import PathDistribution
+    from qwenpaw.plugins.execution import dependencies as deps
+    from qwenpaw.plugins.install_lock import (
+        environment_observation,
+        observation_inputs,
+        observation_write,
+    )
+    from qwenpaw.plugins.dependency_usage import HostModuleFact
+
+    site, source = tmp_path / "site", tmp_path / "plugin"
+    info = site / "sdk-1.0.dist-info"
+    info.mkdir(parents=True)
+    module = site / "shared_ns/actual.py"
+    module.parent.mkdir()
+    module.write_text("VALUE = 1\n")
+    metadata, record = info / "METADATA", info / "RECORD"
+    metadata.write_text(
+        "Name: sdk\nVersion: 1.0\nRequires-Dist: child>=1; extra == 'optional'\n\n"
+        + "description\n" * 4096,
+    )
+    record.write_text("shared_ns/actual.py,,\n")
+    reads, original = Counter(), PathDistribution.read_text
+
+    def counted(distribution, name):
+        if Path(distribution._path) == info:
+            reads[name] += 1
+        return original(distribution, name)
+
+    realpath = deps.os.path.realpath
+
+    def counted_path(path, *args, **kwargs):
+        if path == module:
+            reads["package_path"] += 1
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(PathDistribution, "read_text", counted)
+    monkeypatch.setattr(deps.os.path, "realpath", counted_path)
+    packet = {"code_root": source, "_audit_sites": (site,)}
+    fact = HostModuleFact("plugin_alias", 1, str(module), (), ())
+    async with environment_observation((site,)):
+        inputs = observation_inputs()
+        async with environment_observation((site,)):
+            assert observation_inputs() is inputs
+        first = deps.observe_dependencies(packet, _inventory=inputs)
+        assert first.distributions["sdk"]["requires_dist"] == (
+            "child>=1; extra == 'optional'",
+        )
+        assert deps.host_module_affected(
+            first.distributions["sdk"],
+            (fact,),
+            record_reads=inputs.setdefault("records", {}),
+        )
+        again = deps.observe_dependencies(packet, _inventory=inputs)
+        assert deps.host_module_affected(
+            again.distributions["sdk"],
+            (fact,),
+            record_reads=inputs["records"],
+        )
+        assert reads["METADATA"] == reads["RECORD"] == 1
+        assert reads["package_path"] == 1
+        with observation_write():
+            metadata.write_text("Name: sdk\nVersion: 2.0\n")
+            record.write_text("unrelated.py,,\n")
+        current = deps.observe_dependencies(packet, _inventory=inputs)
+        assert current.distributions["sdk"]["version"] == "2.0"
+        assert not deps.host_module_affected(
+            current.distributions["sdk"],
+            (fact,),
+            record_reads=inputs.setdefault("records", {}),
+        )
+        assert reads["METADATA"] == reads["RECORD"] == 2
+    assert observation_inputs() is None
+    metadata.write_text("Name: sdk\nVersion: 3.0\n")
+    async with environment_observation((site,)):
+        assert observation_inputs() is not inputs
+        current = deps.observe_dependencies(
+            packet,
+            _inventory=observation_inputs(),
+        )
+        assert current.distributions["sdk"]["version"] == "3.0"
+        assert reads["METADATA"] == 3
+
+
 def test_host_dependency_record_retains_loaded_ownership(tmp_path):
     import os
-    import sys
-    from importlib.metadata import PathDistribution
-    from pathlib import PurePosixPath
-    from qwenpaw.plugins.python_backend import _files_for_loaded_origins
+    from dataclasses import replace
+    from qwenpaw.plugins.execution.dependencies import observe_dependencies
+    from qwenpaw.plugins.dependency_usage import (
+        DependencyDeclaration,
+        DependencyUsageRegistry,
+    )
+    from qwenpaw.plugins.ownership import RuntimeOwners
+    from qwenpaw.plugins.dependency_gate import _host_observation_roots
 
     info = tmp_path / "sample-1.0.dist-info"
     info.mkdir()
-    source = tmp_path / "shared_ns" / "loaded.py"
-    source.parent.mkdir()
-    source.write_text("VALUE = 1")
-    record = info / "RECORD"
-    record.write_text(
-        "shared_ns/./loaded.py,,9\n"
-        "unrelated.py,,12\n"
-        "shared_ns/missing.py,,1\n",
+    metadata = info / "METADATA"
+    metadata.write_text("Name: sample\nVersion: 1.0\n")
+    (info / "RECORD").write_text("shared_ns/loaded.py,,\n")
+    packet = {"code_root": tmp_path / "plugin", "_audit_sites": (tmp_path,)}
+    snapshot = observe_dependencies(packet)
+    # Retain compatibility with existing adapters' strong host observations.
+    snapshot = replace(
+        snapshot,
+        distributions={
+            "sample": {
+                **snapshot.distributions["sample"],
+                "loaded_modules": ("shared_ns.loaded",),
+            },
+        },
     )
-    paths = ["shared_ns/loaded.py", "shared_ns/missing.py"]
-    origins = {os.path.normcase(os.path.normpath(path)) for path in paths}
-    distribution = PathDistribution(info)
-    expected = paths[:1] if sys.version_info >= (3, 12) else paths
-    assert _files_for_loaded_origins(distribution, origins) == [
-        PurePosixPath(path) for path in expected
+    retired = str(tmp_path / "retired-search-only")
+    snapshot = replace(
+        snapshot,
+        sites=(*snapshot.sites, retired),
+        dependency_sites=(*snapshot.dependency_sites, retired),
+    )
+    usage = DependencyUsageRegistry(RuntimeOwners())
+    declaration = DependencyDeclaration("history", "old", (), None)
+    old, candidate = usage.declare(declaration), usage.declare(
+        replace(declaration, source_revision="candidate"),
+    )
+    usage.observe_host(old, snapshot)
+    roots = _host_observation_roots(
+        usage.snapshot().uses,
+        (tmp_path,),
+        tmp_path,
+    )
+    assert (
+        retired not in roots
+        and str(canonical_environment_path(tmp_path)) in roots
+    )
+    stamp = metadata.stat()
+    metadata.write_text("Name: sample\nVersion: 2.0\n")
+    os.utime(metadata, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    current = observe_dependencies(packet)
+    usage.observe_host(candidate, current)
+    usage.observe_host(old, replace(current, distributions={}))
+    usage.withdraw(old)
+    history = {
+        use.source_revision: use
+        for use in usage.snapshot().uses
+        if use.origin == "host"
+    }
+    assert history["old"].snapshot.distributions["sample"]["version"] == "1.0"
+    assert (
+        history["candidate"].snapshot.distributions["sample"]["version"]
+        == "2.0"
+    )
+    assert usage.has_declaration(candidate)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdrawn", [False, True])
+async def test_host_dependency_observation_recovers_concurrent_imports(
+    tmp_path,
+    monkeypatch,
+    withdrawn,
+):
+    import importlib
+    from qwenpaw.plugins import python_backend as backend
+    from qwenpaw.plugins.dependency_usage import DependencyUsageRegistry
+    from qwenpaw.plugins.execution_backend import PluginDescription
+    from qwenpaw.plugins.ownership import RuntimeOwners
+
+    site = tmp_path / "site"
+    site.mkdir()
+    names = [f"_host_recovery_{number}" for number in range(3)]
+    for name in names:
+        (site / f"{name}.py").write_text("VALUE = 1\n")
+    monkeypatch.setattr(sys, "path", [str(site)])
+    state, capture = (
+        backend._host_dependency_state,
+        backend._capture_host_module_facts,
+    )
+    monkeypatch.setattr(
+        backend,
+        "_host_dependency_state",
+        lambda: (
+            state()[0],
+            tuple(row for row in state()[1] if row[0] in names),
+        ),
+    )
+    description = PluginDescription(
+        SimpleNamespace(id="host-recovery", sdk=None),
+        tmp_path / "plugin",
+        None,
+        None,
+        source_identity="original",
+        requirements=(),
+    )
+    usage = DependencyUsageRegistry(RuntimeOwners())
+    token = usage.declare(description.dependency_declaration())
+    imported = []
+
+    def concurrent(*args, **kwargs):
+        facts = capture(*args, **kwargs)
+        if len(imported) < 2:
+            imported.append(importlib.import_module(names[len(imported) + 1]))
+        elif withdrawn:
+            usage.withdraw(token)
+        return facts
+
+    try:
+        importlib.import_module(names[0])
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "_capture_host_module_facts", concurrent)
+            await backend.PythonBackend.observe_host_dependencies(
+                description,
+                usage,
+                token,
+            )
+        assert (
+            len(imported) == 2 and len(usage.pending_host_observations()) == 1
+        )
+        # Pending work survives module removal and admission withdrawal.
+        for name in names:
+            sys.modules.pop(name, None)
+        await backend.PythonBackend.reconcile_host_observations(usage)
+        host = next(
+            use for use in usage.snapshot().uses if use.origin == "host"
+        )
+        assert (
+            host.source_revision == "original" and host.environment is not None
+        )
+        assert host.snapshot is None
+        assert {fact.name for fact in host.host_modules} == set(names)
+        assert not usage.pending_host_observations()
+        assert usage.has_declaration(token) is not withdrawn
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
+        importlib.invalidate_caches()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unrelated",
+        "required",
+        "transitive",
+        "also_installed",
+        "versionless_egg",
+        "ambiguous_name",
+    ],
+)
+@pytest.mark.parametrize("parser", ["stdlib", "backport"])
+def test_missing_metadata_preserves_audit_boundaries(
+    tmp_path,
+    monkeypatch,
+    case,
+    parser,
+):
+    from importlib import metadata
+    from qwenpaw.plugins.execution import dependencies as deps
+
+    site, source = tmp_path / "site", tmp_path / "plugin"
+    source.mkdir()
+    broken = site / {
+        "versionless_egg": "qoder_agent_sdk.egg-info",
+        "ambiguous_name": "qoder-agent-sdk-1.0.9.dist-info",
+    }.get(case, "qoder_agent_sdk-1.0.9.dist-info")
+    (broken / "licenses").mkdir(parents=True)
+    healthy = site / "torch-2.0.dist-info"
+    healthy.mkdir()
+    (healthy / "METADATA").write_text(
+        "Name: torch\nVersion: 2.0\n"
+        + ("Requires-Dist: qoder-agent-sdk\n" if case == "transitive" else ""),
+    )
+    distributions = [
+        metadata.PathDistribution(healthy),
+        metadata.PathDistribution(broken)
+        if parser == "stdlib"
+        else SimpleNamespace(_path=broken, metadata=None),
     ]
-    from qwenpaw.plugins.python_backend import _observe_host_dependencies
-
-    (info / "METADATA").write_text("Name: sample\nVersion: 1.0\n")
-    loaded = (("shared_ns.loaded", str(source)),)
-    original = record.read_text()
-    _, imported = _observe_host_dependencies(
-        tmp_path / "plugin",
-        (tmp_path,),
-        loaded,
+    if case == "also_installed":
+        installed = site / "qoder_agent_sdk-2.0.dist-info"
+        installed.mkdir()
+        (installed / "METADATA").write_text(
+            "Name: qoder-agent-sdk\nVersion: 2.0\n",
+        )
+        distributions.append(metadata.PathDistribution(installed))
+    monkeypatch.setattr(
+        deps.metadata,
+        "distributions",
+        lambda **kwargs: iter(distributions),
     )
-    assert "sample" in imported
-    record.write_text("unrelated.py,,12\n")
-    _, imported = _observe_host_dependencies(
-        tmp_path / "plugin",
-        (tmp_path,),
-        loaded,
-    )
-    assert "sample" not in imported
-    record.write_text(original)
-    _, imported = _observe_host_dependencies(
-        tmp_path / "plugin",
-        (tmp_path,),
-        loaded,
-    )
-    assert "sample" in imported
-    with record.open("a") as stream:
-        stream.write("unrelated.py,,not-a-size\n")
-    with pytest.raises(ValueError):
-        _files_for_loaded_origins(distribution, origins)
+    packet = {
+        "code_root": source,
+        "_audit_sites": (site,),
+        "_requirements": [
+            "torch"
+            if case in {"unrelated", "transitive", "ambiguous_name"}
+            else "qoder-agent-sdk",
+        ],
+    }
+    if case != "unrelated":
+        with pytest.raises(
+            deps.ProtocolValidationError,
+            match="DEPENDENCY_METADATA_INVALID",
+        ):
+            deps.observe_dependencies(packet)
+    else:
+        snapshot = deps.observe_dependencies(packet)
+        assert snapshot.distributions["torch"]["version"] == "2.0"
+        assert "qoder-agent-sdk" not in snapshot.distributions
+    assert (broken / "licenses").is_dir()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "layout",
+    ["ordinary", "namespace_alias", "unknown", "zip"],
+)
+async def test_host_dependency_boundaries_keep_preexisting_and_removed_imports(
+    tmp_path,
+    monkeypatch,
+    layout,
+):
+    from types import ModuleType
+    from importlib.metadata import PathDistribution
+    from qwenpaw.plugins import python_backend as backend
+    from qwenpaw.plugins.dependency_usage import (
+        DependencyDeclaration,
+        DependencyUsageRegistry,
+    )
+    from qwenpaw.plugins.execution.dependencies import host_module_affected
+    from qwenpaw.plugins.ownership import RuntimeOwners
+
+    site = tmp_path / "site"
+    site.mkdir()
+    monkeypatch.setattr(sys, "path", [str(site)])
+    source = tmp_path / "plugin"
+    source.mkdir()
+    description = SimpleNamespace(
+        manifest=SimpleNamespace(id="host-history"),
+        source_path=source,
+    )
+    usage = DependencyUsageRegistry(RuntimeOwners())
+    token = usage.declare(
+        DependencyDeclaration("host-history", "source", (), None),
+    )
+    names = (
+        ["before", "during", "teardown"]
+        if layout == "ordinary"
+        else ["shared_ns.actual", "plainowner"]
+    )
+    if layout == "zip":
+        names = ["zipped_sdk"]
+    state, reads = backend._host_dependency_state, []
+    monkeypatch.setattr(
+        backend,
+        "_host_dependency_state",
+        lambda: (
+            state()[0],
+            tuple(row for row in state()[1] if row[0] in (*names, "own")),
+        ),
+    )
+    read_text = PathDistribution.read_text
+
+    def counted(distribution, name):
+        reads.append(name)
+        return read_text(distribution, name)
+
+    monkeypatch.setattr(PathDistribution, "read_text", counted)
+    for name in names:
+        path = site / (name.replace(".", "/") + ".py")
+        path.parent.mkdir(exist_ok=True)
+        if layout == "zip":
+            import zipfile
+
+            archive = site / "bundle.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("zipped_sdk.py", "VALUE = 1\n")
+            path = archive / "zipped_sdk.py"
+        else:
+            path.write_text("VALUE = 1\n")
+        module = ModuleType(name)
+        module.__file__ = str(path)
+        monkeypatch.setitem(sys.modules, name, module)
+        await backend.PythonBackend.observe_host_dependencies(
+            description,
+            usage,
+            token,
+        )
+        monkeypatch.delitem(sys.modules, name)
+    own = source / "main.py"
+    own.touch()
+    module = ModuleType("own")
+    module.__file__ = str(own)
+    monkeypatch.setitem(sys.modules, "own", module)
+    await backend.PythonBackend.observe_host_dependencies(
+        description,
+        usage,
+        token,
+    )
+    if layout not in {"ordinary", "zip"}:
+        namespace = ModuleType("shared_ns")
+        namespace.__path__ = [str(site / "shared_ns")]
+        monkeypatch.setitem(sys.modules, "shared_ns", namespace)
+        names.append("shared_ns")
+        await backend.PythonBackend.observe_host_dependencies(
+            description,
+            usage,
+            token,
+        )
+    initial = usage.host_modules()
+    assert {fact.name for fact in initial} == set(names)
+    assert (
+        not reads
+    )  # No metadata, RECORD or wheel-tag audit on cold/stable reads.
+    assert all(fact.file_witness for fact in initial)
+    # An unrelated path change and a new registry token retain the old facts.
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    sys.path.append(str(extra))
+    await backend.PythonBackend.observe_host_dependencies(
+        description,
+        usage,
+        token,
+    )
+    assert usage.host_modules() == initial and not reads
+    usage.withdraw(token)
+    assert usage.host_modules() == initial
+
+    # Write-time ownership/shadow checks still cover removed and namespace modules.
+    info = site / "replacement-2.0.dist-info"
+    info.mkdir()
+    (info / "RECORD").write_text(
+        (
+            (names[0].replace(".", "/") + ".py,,\n")
+            if layout != "unknown"
+            else "broken,,not-a-size\n"
+        ),
+    )
+    if layout == "zip":
+        (info / "RECORD").write_text("bundle.zip,,\n")
+    assert host_module_affected({"metadata_path": str(info)}, initial)
+    if layout == "namespace_alias":
+        (info / "RECORD").write_text("shared_ns/sibling.py,,\n")
+        assert not host_module_affected({"metadata_path": str(info)}, initial)
+        (info / "RECORD").write_text("shared_ns/__init__.py,,\n")
+        assert host_module_affected({"metadata_path": str(info)}, initial)
+        from dataclasses import replace
+        import os
+
+        namespace = next(fact for fact in initial if fact.namespace)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                os.path,
+                "normcase",
+                lambda value: str(value).lower(),
+            )
+            assert host_module_affected(
+                {"metadata_path": str(info)},
+                (replace(namespace, name="SHARED_NS"),),
+            )
+    old_witness = initial[0].file_witness
+    Path(initial[0].file_witness[0][0]).write_text("VALUE = 2\n")
+    assert usage.host_modules()[0].file_witness == old_witness
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "layout",
     [
@@ -685,16 +1802,17 @@ def test_host_dependency_record_retains_loaded_ownership(tmp_path):
         "non_cache_file",
     ],
 )
-def test_dependency_directory_classification_retains_provider_ownership(
+async def test_dependency_directory_classification_retains_provider_ownership(
     tmp_path,
     layout,
+    monkeypatch,
 ):
     from qwenpaw.plugins.execution.dependencies import (
         _installed_metadata,
+        canonical_environment_path,
         dependency_sites,
         observe_dependencies,
     )
-    from qwenpaw.plugins.python_backend import _observe_host_dependencies
 
     site = tmp_path / "site"
     nested = site / "owner" / "_vendor"
@@ -787,8 +1905,11 @@ def test_dependency_directory_classification_retains_provider_ownership(
     else:
         paths = (site, nested)
     classified = dependency_sites(paths)
+    site_key, nested_key = (
+        str(canonical_environment_path(root)) for root in (site, nested)
+    )
     # Lock hints stay conservative until the RECORD audit proves ownership.
-    assert classified[:2] == (str(site.resolve()), str(nested.resolve()))
+    assert classified[:2] == (site_key, nested_key)
     packet = {"code_root": tmp_path / "plugin", "_audit_sites": paths}
     snapshot = observe_dependencies(packet)
     if layout not in {
@@ -799,17 +1920,15 @@ def test_dependency_directory_classification_retains_provider_ownership(
         "non_cache_file",
     }:
         expected_sites = (
-            (str(site.resolve()), str(nested.resolve()))
-            if layout == "mixed"
-            else (str(site.resolve()),)
+            (site_key, nested_key) if layout == "mixed" else (site_key,)
         )
         assert snapshot.dependency_sites == expected_sites
         assert snapshot.distributions["sample-sdk"]["metadata_path"] == (
-            str(public_info)
+            str(canonical_environment_path(public_info))
         )
         if layout == "mixed":
             assert snapshot.distributions["independent"]["metadata_path"] == (
-                str(neighbor_info)
+                str(canonical_environment_path(neighbor_info))
             )
     else:
         assert "sample-sdk" not in snapshot.distributions
@@ -817,88 +1936,121 @@ def test_dependency_directory_classification_retains_provider_ownership(
             "DEPENDENCY_ENVIRONMENT_AMBIGUOUS"
         )
         return
-    observed, imported = _observe_host_dependencies(
-        tmp_path / "plugin",
-        paths,
-        ((loaded_module, str(embedded)),),
-    )
-    assert observed.distributions["sample-sdk"]["metadata_path"] == (
-        str(public_info)
-    )
-    assert imported["owner"]["metadata_path"] == str(owner_info)
-    assert ("sample-sdk" in imported) is (layout != "namespace")
     from dataclasses import replace
+    from types import ModuleType
+    from qwenpaw.plugins import python_backend as backend
+    from qwenpaw.plugins.dependency_usage import (
+        DependencyDeclaration,
+        DependencyUsageRegistry,
+    )
+    from qwenpaw.plugins.ownership import RuntimeOwners
     from qwenpaw.plugins.dependency_gate import evaluate_shared_dependencies
 
-    use = SimpleNamespace(
-        plugin_id="loaded-owner",
-        instance_id=None,
-        generation=None,
-        origin="host",
-        active=True,
-        environment=observed,
-        snapshot=replace(observed, distributions=imported),
+    usage = DependencyUsageRegistry(RuntimeOwners())
+    state = backend._host_dependency_state
+
+    async def observe_loaded(name, origin, plugin_id):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "path", list(map(str, paths)))
+            loaded = ModuleType(name)
+            loaded.__file__ = str(origin)
+            patch.setitem(sys.modules, name, loaded)
+            patch.setattr(
+                backend,
+                "_host_dependency_state",
+                lambda: (
+                    state()[0],
+                    tuple(row for row in state()[1] if row[0] == name),
+                ),
+            )
+            description = SimpleNamespace(
+                manifest=SimpleNamespace(id=plugin_id),
+                source_path=tmp_path / plugin_id,
+            )
+            token = usage.declare(
+                DependencyDeclaration(plugin_id, "first", (), None),
+            )
+            await backend.PythonBackend.observe_host_dependencies(
+                description,
+                usage,
+                token,
+            )
+            usage.withdraw(token)
+        return next(
+            use
+            for use in usage.snapshot().uses
+            if use.origin == "host" and use.plugin_id == plugin_id
+        )
+
+    use = await observe_loaded(loaded_module, embedded, "loaded-owner")
+    assert use.snapshot is None
+    assert any(
+        fact.name == loaded_module and fact.origin == str(embedded)
+        for fact in use.host_modules
     )
-    decision = evaluate_shared_dependencies(
+    stable = evaluate_shared_dependencies(
         None,
-        observed,
+        snapshot,
         plugin_id="incoming",
         uses=(use,),
     )
-    assert not decision.require_restart
-    assert not decision.host_conflicts
-    if layout == "namespace":
-        return
+    assert stable.already_satisfied and not stable.require_restart
 
-    # Observe a real loaded embedded copy before the public provider exists.
     import shutil
 
     public.unlink()
     shutil.rmtree(public_info)
-    before, imported = _observe_host_dependencies(
-        tmp_path / "plugin",
-        paths,
-        ((loaded_module, str(embedded)),),
-    )
+    before = observe_dependencies(packet)
     other_use = None
     if layout == "namespace_overlap":
         other_embedded = nested / "shared_namespace/two.py"
         other_embedded.write_text("VALUE = 'other embedded'\n")
         with (owner_info / "RECORD").open("a") as stream:
             stream.write(f"{other_embedded.relative_to(site).as_posix()},,\n")
-        other_before, other_imported = _observe_host_dependencies(
-            tmp_path / "plugin",
-            paths,
-            (("shared_namespace.two", str(other_embedded)),),
-        )
-        assert imported["owner"]["loaded_modules"] == ("shared_namespace.one",)
-        assert other_imported["owner"]["loaded_modules"] == (
+        other_use = await observe_loaded(
             "shared_namespace.two",
-        )
-        other_use = SimpleNamespace(
-            **{
-                **vars(use),
-                "plugin_id": "loaded-other",
-                "snapshot": replace(
-                    other_before,
-                    distributions=other_imported,
-                ),
-            },
+            other_embedded,
+            "loaded-other",
         )
     public.write_text("VALUE = 'public'\n")
     install(site, "sample_sdk", "2.0", [module])
-    use.snapshot = replace(before, distributions=imported)
+    observed = observe_dependencies(packet)
     decision = evaluate_shared_dependencies(
         None,
         observed,
         plugin_id="incoming",
         uses=(use,),
+        installed_distributions=before.distributions,
     )
+    if layout == "namespace":
+        assert decision.already_satisfied and not decision.require_restart
+        return
     assert decision.require_restart
     assert any(
-        "sample-sdk shadows a loaded embedded module" in conflict
+        "host loaded-owner: sample-sdk" in conflict
         for conflict in decision.host_conflicts
     )
+    if layout == "owned":
+        origin = str(site / "planned_sdk-2.0.dist-info")
+        proposed = replace(
+            before,
+            distributions={
+                **before.distributions,
+                "planned-sdk": {
+                    **observed.distributions["sample-sdk"],
+                    "metadata_path": origin,
+                },
+            },
+        )
+        addition = evaluate_shared_dependencies(
+            None,
+            proposed,
+            plugin_id="incoming",
+            uses=(use,),
+            installed_distributions=before.distributions,
+            planned_records={origin: "unrelated_sdk.py,,\n"},
+        )
+        assert addition.already_satisfied and not addition.require_restart
     if other_use is not None:
         for consumers in ((other_use, use), (use, other_use)):
             decision = evaluate_shared_dependencies(
@@ -906,25 +2058,30 @@ def test_dependency_directory_classification_retains_provider_ownership(
                 observed,
                 plugin_id="incoming",
                 uses=consumers,
+                installed_distributions=before.distributions,
             )
-            assert decision.require_restart
-            assert decision.host_conflicts == [
-                "host loaded-owner: sample-sdk shadows a loaded "
-                "embedded module",
-            ]
-        # The next gate must reread the same provider's changed RECORD.
+            assert (
+                decision.require_restart and len(decision.host_conflicts) == 1
+            )
+            assert "loaded-owner" in decision.host_conflicts[0]
+        # Each new gate reads the changed RECORD, even with restored timestamps.
+        stamp = (public_info / "RECORD").stat()
         (public_info / "RECORD").write_text("shared_namespace/two.py,,\n")
+        import os
+
+        os.utime(
+            public_info / "RECORD",
+            ns=(stamp.st_atime_ns, stamp.st_mtime_ns),
+        )
         decision = evaluate_shared_dependencies(
             None,
             observed,
             plugin_id="incoming",
             uses=(use, other_use),
+            installed_distributions=before.distributions,
         )
-        assert decision.require_restart
-        assert decision.host_conflicts == [
-            "host loaded-other: sample-sdk shadows a loaded "
-            "embedded module",
-        ]
+        assert decision.require_restart and len(decision.host_conflicts) == 1
+        assert "loaded-other" in decision.host_conflicts[0]
 
 
 @pytest.mark.asyncio
@@ -1064,9 +2221,11 @@ async def test_dependency_import_resolution_checks_supplemental_changes(
         if passes <= 2 or change == "continuous":
             module = ModuleType("_qwenpaw_supplemental_import")
             module.__file__ = str(
-                source
-                if change == "relevant" and passes == 2
-                else others[passes - 1],
+                (
+                    source
+                    if change == "relevant" and passes == 2
+                    else others[passes - 1]
+                ),
             )
             monkeypatch.setitem(sys.modules, module.__name__, module)
         release.set()
@@ -1135,7 +2294,7 @@ async def test_async_dependency_targets_reject_changed_host_paths(
             [*sys.path, str(tmp_path / "new-site")],
         )
     else:
-        assert admission.targets == (tmp_path / "site",)
+        assert tmp_path / "site" in admission.targets
         selection.runtime = None
     with pytest.raises(RuntimeError, match="IDENTITY_CHANGED"):
         admission.validate()
@@ -1156,9 +2315,10 @@ async def test_frozen_dependency_path_preparation_and_loop_publication(
 
     root = tmp_path / "runtime"
     bucket = root / "python"
-    target = bucket / "bundle-new" / "site"
+    target = bucket / "site"
     old = bucket / "bundle-old" / "site"
-    paths = [str(old), str(bucket / "site"), str(tmp_path / "host")]
+    old.mkdir(parents=True)
+    paths = [str(tmp_path / "host")]
     monkeypatch.setattr(sys, "path", paths[:])
     monkeypatch.setenv("QWENPAW_PLUGIN_SITE", "before")
     monkeypatch.setattr(loader_mod, "_is_frozen", lambda: True)
@@ -1205,6 +2365,7 @@ async def test_frozen_dependency_path_preparation_and_loop_publication(
         await asyncio.wait_for(pending, 5)
         assert len(publications) == 1
         assert sys.path == [str(target), str(tmp_path / "host")]
+        assert str(old) not in sys.path
         assert os.environ["QWENPAW_PLUGIN_SITE"] == str(target)
 
 
@@ -1261,11 +2422,13 @@ site = Path(sys.argv[2])
 with m.file_lock(m._gate(site)), m.file_lock(m._admission_gate(site)):
     marker = m.repair_marker(site)
     marker.write_text('Shared dependency publication requires verification.\\n')
-    print('READY', flush=True)
+    sys.stdout.buffer.write(b'READY\\n')
+    sys.stdout.buffer.flush()
     assert sys.stdin.readline().strip() == 'RELEASE'
     if sys.argv[3] == 'False':
         marker.unlink()
-print('COMPLETED', flush=True)
+sys.stdout.buffer.write(b'COMPLETED\\n')
+sys.stdout.buffer.flush()
 """
     writer = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -1362,3 +2525,265 @@ print('COMPLETED', flush=True)
         record = records["publication-probe"]
         assert record.status == "active", record.diagnostics
         await following.unload_plugin("publication-probe")
+
+
+@pytest.mark.parametrize(
+    ("shadows_loaded_module", "file_backed_record"),
+    [(False, False), (True, False), (False, True)],
+)
+async def test_additions_keep_dependency_inspection_scope_stable(
+    tmp_path,
+    monkeypatch,
+    shadows_loaded_module,
+    file_backed_record,
+):
+    """A newly reachable dependency is inspected equally before/after writes."""
+    import hashlib
+    import zipfile
+
+    from qwenpaw.plugins.dependency_gate import (
+        SharedDependencyError,
+        prepare_shared_dependencies,
+    )
+    from qwenpaw.plugins.dependency_usage import HostModuleFact
+    from qwenpaw.plugins.execution.dependencies import (
+        observe_dependencies,
+        repair_marker,
+    )
+    from qwenpaw.plugins.wheel_additions import WheelAddition
+    from .test_manifest_dependencies import write_wheel
+
+    if file_backed_record:
+        monkeypatch.setattr(
+            "qwenpaw.plugins.wheel_additions._IN_MEMORY_BYTES",
+            128,
+        )
+    site = tmp_path / "site"
+    owner = write_wheel(
+        tmp_path,
+        "audit-owner",
+        payload={
+            "audit-owner-extra.pth": "# Existing file, discovered by a deeper audit\n",
+            "audit_owner/_vendor/loaded_external.py": "VALUE = 'embedded'\n",
+        },
+    )
+    with zipfile.ZipFile(owner) as archive:
+        archive.extractall(site)
+    before = {
+        str(p.relative_to(site)): p.read_bytes()
+        for p in site.rglob("*")
+        if p.is_file()
+    }
+    wheel = write_wheel(
+        tmp_path,
+        "audit-request",
+        metadata_headers="Requires-Dist: audit-owner>=1\n",
+        payload={"loaded_external.py": "VALUE = 'public'\n"}
+        if shadows_loaded_module
+        else {},
+    )
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("audit-request==1.0\n")
+    packet = {
+        "code_root": str(tmp_path / "candidate"),
+        "_audit_sites": [str(site)],
+        "_requirements": ["audit-request==1.0"],
+    }
+    initial = observe_dependencies(packet)
+    assert initial.distributions["audit-owner"]["top_level"] == (
+        "audit_owner",
+    )
+    facts = tuple(
+        HostModuleFact(name, 1, str(site / path), (), ())
+        for name, path in (
+            ("audit_owner", "audit_owner/__init__.py"),
+            ("loaded_external", "audit_owner/_vendor/loaded_external.py"),
+        )
+    )
+    use = SimpleNamespace(
+        origin="host",
+        plugin_id="running-hub",
+        host_modules=facts,
+        snapshot=None,
+        read_admitted=False,
+        environment=SimpleNamespace(sites=(str(site),)),
+    )
+    usage = SimpleNamespace(
+        snapshot=lambda *args, **kwargs: SimpleNamespace(uses=(use,)),
+    )
+
+    async def audit(_spec):
+        return SimpleNamespace(snapshot=observe_dependencies(packet))
+
+    install = prepare_shared_dependencies(
+        SimpleNamespace(audit=audit),
+        SimpleNamespace(
+            python_executable=sys.executable,
+            support_root=Path(__file__).resolve().parents[3] / "src",
+        ),
+        plugin_id="incoming",
+        requirements_file=requirements,
+        usage_registry=usage,
+        install_target=site,
+        wheels=(
+            WheelAddition(
+                wheel,
+                hashlib.sha256(wheel.read_bytes()).hexdigest(),
+            ),
+        ),
+    )
+    if shadows_loaded_module:
+        with pytest.raises(
+            SharedDependencyError,
+            match="audit-request.*shadows",
+        ):
+            await install
+        assert not (site / "audit_request").exists()
+    else:
+        result = await install
+        assert result.distributions["audit-request"]["version"] == "1.0"
+        assert (
+            "audit-owner-extra"
+            in result.distributions["audit-owner"]["top_level"]
+        )
+        assert (site / "audit_request/__init__.py").is_file()
+    assert all(
+        (site / path).read_bytes() == content
+        for path, content in before.items()
+    )
+    assert not repair_marker(site).exists()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["validation_cancel", "audit_error", "audit_cancel"],
+)
+async def test_shared_install_closes_mapping_at_cancellation_boundaries(
+    tmp_path,
+    monkeypatch,
+    failure,
+):
+    import asyncio
+    import hashlib
+    import mmap
+    import threading
+
+    from qwenpaw.plugins import wheel_additions as wheels
+    from qwenpaw.plugins.dependency_gate import prepare_shared_dependencies
+    from qwenpaw.plugins.execution.dependencies import observe_dependencies
+    from qwenpaw.plugins.install_lock import (
+        environment_install_lock_path,
+        plugin_install_lock,
+    )
+    from .test_manifest_dependencies import write_wheel
+
+    wheel = write_wheel(
+        tmp_path,
+        "close-probe",
+        payload={"close_probe/data.bin": b"x" * 8192},
+    )
+    monkeypatch.setattr(wheels, "_IN_MEMORY_BYTES", 4096)
+    mappings = []
+    original_map = mmap.mmap
+
+    def mapped(*args, **kwargs):
+        value = original_map(*args, **kwargs)
+        mappings.append(value)
+        return value
+
+    monkeypatch.setattr(mmap, "mmap", mapped)
+    site = tmp_path / "site"
+    site.mkdir()
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("close-probe==1.0\n")
+    ready, release = threading.Event(), threading.Event()
+    stopped_in_validation = threading.Event()
+    original_digest = wheels._record_digest
+
+    def digest(content, cancel):
+        if failure == "validation_cancel" and len(content) > 4096:
+            ready.set()
+            assert release.wait(5)
+        try:
+            return original_digest(content, cancel)
+        except asyncio.CancelledError:
+            stopped_in_validation.set()
+            raise
+
+    monkeypatch.setattr(wheels, "_record_digest", digest)
+
+    async def audit(_spec):
+        if (site / "close_probe/data.bin").exists():
+            ready.set()
+            if failure == "audit_error":
+                raise RuntimeError("audit failed")
+            await asyncio.Event().wait()
+        return SimpleNamespace(
+            snapshot=observe_dependencies(
+                {
+                    "code_root": str(tmp_path / "candidate"),
+                    "_audit_sites": [str(site)],
+                    "_requirements": ["close-probe==1.0"],
+                },
+            ),
+        )
+
+    loader = PluginLoader([tmp_path / "plugins"])
+
+    async def prepare():
+        async with loader._dependency_install_scope(tmp_path):
+            await prepare_shared_dependencies(
+                SimpleNamespace(audit=audit),
+                SimpleNamespace(
+                    python_executable=sys.executable,
+                    support_root=Path(__file__).resolve().parents[3] / "src",
+                ),
+                plugin_id="close-probe",
+                requirements_file=requirements,
+                usage_registry=SimpleNamespace(
+                    snapshot=lambda *a, **k: SimpleNamespace(uses=()),
+                ),
+                install_target=site,
+                wheels=(
+                    wheels.WheelAddition(
+                        wheel,
+                        hashlib.sha256(wheel.read_bytes()).hexdigest(),
+                    ),
+                ),
+            )
+
+    task = asyncio.create_task(prepare())
+    shutdown = None
+    try:
+        assert await asyncio.to_thread(ready.wait, 5)
+        if failure == "validation_cancel":
+            shutdown = asyncio.create_task(loader.stop_dependency_installs())
+            await asyncio.sleep(0)
+            assert loader._dependency_installs[task].is_set()
+        elif failure == "audit_cancel":
+            task.cancel()
+        release.set()
+        expected = (
+            RuntimeError
+            if failure == "audit_error"
+            else asyncio.CancelledError
+        )
+        with pytest.raises(expected) as error:
+            await task
+        assert error.value.__traceback__ is not None
+        assert mappings and all(value.closed for value in mappings)
+        if failure == "validation_cancel":
+            assert stopped_in_validation.is_set()
+            assert not (site / "close_probe/data.bin").exists()
+            with plugin_install_lock(
+                environment_install_lock_path(site),
+                timeout=0,
+            ) as acquired:
+                assert acquired
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if shutdown is not None:
+            await shutdown

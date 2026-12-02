@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
+from email.message import Message
 from importlib import metadata
 from importlib.machinery import EXTENSION_SUFFIXES
 from importlib.util import source_from_cache
 import inspect
 import os
 from pathlib import Path
+import re
 import sys
 import sysconfig
 from typing import Any, Mapping
@@ -211,53 +214,176 @@ class DependencySnapshot:
         }
 
 
-def protected_dependency_target(path):
-    """Protect local stdlib/support while preserving actual package sites."""
-    target = canonical_environment_path(path)
+@dataclass(frozen=True)
+class DependencyReadEvidence:
+    """Read eligibility is not distribution ownership or write evidence."""
+
+    executable: str
+    prefix: str
+    sites: tuple[str, ...]
+    marker_environment: Mapping[str, str]
+    supported_tags: tuple[str, ...]
+    versions: Mapping[str, str | None]
+    dependency_sites: tuple[str, ...]
+    warnings: tuple[str, ...] = ()
+
+    def to_mapping(self):
+        return {
+            "evidence_kind": "read",
+            "evidence_version": 2,
+            "executable": self.executable,
+            "prefix": self.prefix,
+            "sites": list(self.sites),
+            "dependency_sites": list(self.dependency_sites),
+            "marker_environment": dict(self.marker_environment),
+            "supported_tags": list(self.supported_tags),
+            "versions": dict(self.versions),
+            "warnings": list(self.warnings),
+        }
+
+    @classmethod
+    def from_mapping(cls, value):
+        fields = {
+            "evidence_kind",
+            "evidence_version",
+            "executable",
+            "prefix",
+            "sites",
+            "dependency_sites",
+            "marker_environment",
+            "supported_tags",
+            "versions",
+            "warnings",
+        }
+        if (
+            not isinstance(value, Mapping)
+            or set(value) != fields
+            or value["evidence_kind"] != "read"
+            or type(value["evidence_version"]) is not int
+            or value["evidence_version"] != 2
+        ):
+            raise dependency_error()
+        for name in ("executable", "prefix"):
+            if (
+                not isinstance(value[name], str)
+                or not Path(value[name]).is_absolute()
+            ):
+                raise dependency_error()
+        for name in (
+            "sites",
+            "dependency_sites",
+            "supported_tags",
+            "warnings",
+        ):
+            if (
+                not isinstance(value[name], list)
+                or len(value[name]) > 10000
+                or any(
+                    not isinstance(item, str) or not item
+                    for item in value[name]
+                )
+            ):
+                raise dependency_error()
+        if any(not Path(site).is_absolute() for site in value["sites"]):
+            raise dependency_error()
+        if not set(value["dependency_sites"]) <= set(value["sites"]):
+            raise dependency_error()
+        environment = value["marker_environment"]
+        versions = value["versions"]
+        if (
+            not isinstance(environment, Mapping)
+            or set(environment) != set(default_environment())
+            or any(not isinstance(item, str) for item in environment.values())
+            or not isinstance(versions, Mapping)
+            or len(versions) > 10000
+        ):
+            raise dependency_error()
+        for name, version in versions.items():
+            if not isinstance(name, str) or canonicalize_name(name) != name:
+                raise dependency_error()
+            if version is not None:
+                try:
+                    Version(version)
+                except (TypeError, ValueError):
+                    raise dependency_error() from None
+        return cls(
+            value["executable"],
+            value["prefix"],
+            tuple(value["sites"]),
+            dict(environment),
+            tuple(value["supported_tags"]),
+            dict(versions),
+            tuple(value["dependency_sites"]),
+            tuple(value["warnings"]),
+        )
+
+
+def _dependency_protection_roots(resolved=None):
+    """Resolve common protection inputs once per synchronous classification."""
+    if resolved is None:
+        resolved = {}
+
+    def canonical_roots(paths):
+        for path in paths:
+            if path and str(path) not in resolved:
+                resolved[str(path)] = canonical_environment_path(path)
+        return {str(resolved[str(path)]) for path in paths if path}
+
+    package_roots = canonical_roots(
+        (
+            sysconfig.get_path("purelib"),
+            sysconfig.get_path("platlib"),
+        ),
+    )
+    standard = canonical_roots(
+        (
+            sysconfig.get_path("stdlib"),
+            sysconfig.get_path("platstdlib"),
+            sysconfig.get_config_var("DESTSHARED"),
+        ),
+    )
+    source = Path(__file__).resolve()
+    support = canonical_roots((source.parents[3], source.parent))
+    return package_roots, standard, support - package_roots
+
+
+def _protected_dependency_target(target, roots):
+    package_roots, standard, support = roots
 
     def contains(root):
         parts = Path(root).parts
         return target.parts[: len(parts)] == parts
 
-    package_roots = {
-        str(canonical_environment_path(path))
-        for path in (
-            sysconfig.get_path("purelib"),
-            sysconfig.get_path("platlib"),
-        )
-        if path
-    }
-    standard = {
-        str(canonical_environment_path(path))
-        for path in (
-            sysconfig.get_path("stdlib"),
-            sysconfig.get_path("platstdlib"),
-            sysconfig.get_config_var("DESTSHARED"),
-        )
-        if path
-    }
-    support = {
-        str(canonical_environment_path(Path(__file__).resolve().parents[3])),
-        str(canonical_environment_path(Path(__file__).resolve().parent)),
-    }
-    return any(contains(root) for root in support - package_roots) or (
+    return any(contains(root) for root in support) or (
         any(contains(root) for root in standard)
         and not any(contains(root) for root in package_roots)
+    )
+
+
+def protected_dependency_target(path):
+    """Protect local stdlib/support while preserving actual package sites."""
+    return _protected_dependency_target(
+        canonical_environment_path(path),
+        _dependency_protection_roots(),
     )
 
 
 def dependency_sites(sites, *, explicit=(), distributions=()):
     """Classify roots without granting explicit paths protected writes."""
     del explicit, distributions
-    return tuple(
-        dict.fromkeys(
-            str(canonical_environment_path(path))
-            for path in sites
-            if path
-            and Path(path).is_dir()
-            and not protected_dependency_target(path)
-        ),
-    )
+    roots = None
+    resolved = {}
+    classified = {}
+    for path in dict.fromkeys(str(path) for path in sites if path):
+        if Path(path).is_dir():
+            if roots is None:
+                roots = _dependency_protection_roots(resolved)
+            if str(path) not in resolved:
+                resolved[str(path)] = canonical_environment_path(path)
+            target = resolved[str(path)]
+            if not _protected_dependency_target(target, roots):
+                classified[str(target)] = None
+    return tuple(classified)
 
 
 def _read_record(distribution, metadata_path, records):
@@ -271,7 +397,16 @@ def _read_record(distribution, metadata_path, records):
 
 def _record_entries(distribution, *, metadata_path=None, record_reads=None):
     """Validate RECORD once without allocating a Path for each file."""
+    key = ("entries", metadata_path)
     record = _read_record(distribution, metadata_path, record_reads)
+    if record_reads is not None and metadata_path is not None:
+        if key not in record_reads:
+            record_reads[key] = _parse_record_entries(record)
+        return record_reads[key]
+    return _parse_record_entries(record)
+
+
+def _parse_record_entries(record):
     if not record:
         return None
     entries = []
@@ -300,6 +435,71 @@ def _record_names(entries, *, allow_external=False):
             continue
         names.add(os.path.normcase(os.path.normpath(item)))
     return names
+
+
+def host_module_affected(row, facts, *, record_reads=None):
+    """Check file ownership and module shadowing.
+
+    Reuse record_reads only within the same filesystem observation.
+    """
+    facts = tuple(facts)
+    if not facts:
+        return False
+    if _provides_loaded_modules(
+        row,
+        (fact.name for fact in facts if not fact.namespace),
+        record_reads=record_reads,
+    ):
+        return True
+    origin = row["metadata_path"]
+    entries = _record_entries(
+        metadata.Distribution.at(origin),
+        metadata_path=origin,
+        record_reads=record_reads,
+    )
+    names = _record_names(entries, allow_external=True)
+    if names is None:
+        return True
+    namespace_ancestors = {
+        "/".join(parts[:index])
+        for fact in facts
+        if fact.namespace
+        for parts in (
+            os.path.normcase(fact.name.replace(".", "/"))
+            .replace("\\", "/")
+            .split("/"),
+        )
+        for index in range(1, len(parts) + 1)
+    }
+    for name in names:
+        parts = name.replace("\\", "/").split("/")
+        if parts[-1].endswith((".py", ".pyc", *EXTENSION_SUFFIXES)):
+            direct = "/".join((*parts[:-1], parts[-1].split(".", 1)[0]))
+            if direct in namespace_ancestors or (
+                parts[-1].split(".", 1)[0] == "__init__"
+                and "/".join(parts[:-1]) in namespace_ancestors
+            ):
+                return True
+    sources = {
+        os.path.normcase(os.path.realpath(value))
+        for fact in facts
+        for value in (
+            fact.origin,
+            *fact.locations,
+            *(witness[0] for witness in fact.file_witness),
+        )
+    }
+    key = ("resolved_paths", origin)
+    if record_reads is None or key not in record_reads:
+        site = Path(origin).parent
+        paths = {
+            os.path.normcase(os.path.realpath(site / name)) for name in names
+        }
+        if record_reads is not None:
+            record_reads[key] = paths
+    else:
+        paths = record_reads[key]
+    return not sources.isdisjoint(paths)
 
 
 def _provides_loaded_modules(
@@ -394,6 +594,54 @@ def _installed_metadata(
     embedded_sites=None,
     embedded_owners=None,
     record_reads=None,
+    inventory=None,
+):
+    """Reuse unfiltered metadata only in a caller-owned observation."""
+    key = ("metadata", tuple(str(site) for site in sites))
+    if inventory is None or key not in inventory:
+        embedded, owners = set(), {}
+        result = _read_installed_metadata(
+            sites,
+            embedded_sites=embedded,
+            embedded_owners=owners,
+            record_reads=record_reads,
+        )
+        if inventory is not None:
+            inventory[key] = (result, embedded, owners)
+    else:
+        result, embedded, owners = inventory[key]
+    if embedded_sites is not None:
+        embedded_sites.update(embedded)
+    if embedded_owners is not None:
+        embedded_owners.update(owners)
+    rows, invalid, observed = result
+    return (
+        {name: dict(row) for name, row in rows.items()},
+        dict(invalid),
+        dict(observed),
+    )
+
+
+class _HeaderDistribution(metadata.PathDistribution):
+    """Use the native metadata parser without its unused description body."""
+
+    def read_text(self, filename):
+        value = super().read_text(filename)
+        if value and (
+            boundary := re.search(r"\A(?:\r\n|\n|\r)|\n\r?\n|\r\r", value)
+        ):
+            # Keep the separator: empty headers with a body are still a
+            # present METADATA file and must not fall through to PKG-INFO.
+            return value[: boundary.end()]
+        return value
+
+
+def _read_installed_metadata(
+    sites,
+    *,
+    embedded_sites=None,
+    embedded_owners=None,
+    record_reads=None,
 ):
     """Read metadata headers and invalid names without importing code."""
     # pylint: disable=protected-access
@@ -421,10 +669,25 @@ def _installed_metadata(
             parents[parent] = str(canonical_environment_path(origin.parent))
         # Preserve the audited site's spelling in the serialized snapshot.
         origin = Path(parents[parent]) / origin.name
-        installed_metadata = distribution.metadata
+        installed_metadata = (
+            _HeaderDistribution(distribution._path)
+            if type(distribution) is metadata.PathDistribution
+            else distribution
+        ).metadata
+        inferred_name, separator, inferred_version = origin.stem.partition("-")
+        if installed_metadata is None or not installed_metadata.get("Name"):
+            # Missing headers can be attributed only to an identifiable package.
+            try:
+                canonicalize_name(inferred_name, validate=True)
+                if separator:
+                    Version(inferred_version)
+            except ValueError:
+                raise dependency_error() from None
+            if installed_metadata is None:
+                installed_metadata = Message()
         name = installed_metadata.get("Name")
         version = installed_metadata.get("Version")
-        key = str(canonicalize_name(name or origin.name.split("-", 1)[0]))
+        key = str(canonicalize_name(name or inferred_name))
         if not valid_metadata_headers(
             installed_metadata,
             ("Name", "Version"),
@@ -571,7 +834,13 @@ def retains_installed_wheel_source(requirement, row, installed) -> bool:
         return False
 
 
-def _dependency_closure(requirements, rows, environment):
+def _dependency_closure(
+    requirements,
+    rows,
+    environment,
+    *,
+    verify_sources=True,
+):
     """Traverse active metadata edges with their requested extras intact."""
     from packaging.requirements import Requirement
 
@@ -589,13 +858,14 @@ def _dependency_closure(requirements, rows, environment):
             for extra in ("", *parent_extras)
         ):
             continue
-        if requirement.extras and not transitive:
-            raise dependency_error("DEPENDENCY_UNSATISFIED")
         name = str(canonicalize_name(requirement.name))
         row = rows.get(name)
         if requirement.url and (
             not transitive
-            or not retains_installed_wheel_source(requirement, row, row)
+            or (
+                verify_sources
+                and not retains_installed_wheel_source(requirement, row, row)
+            )
         ):
             raise dependency_error("DEPENDENCY_UNSATISFIED")
         yield name, requirement
@@ -607,6 +877,58 @@ def _dependency_closure(requirements, rows, environment):
             )
 
 
+def _inventory_sites(code_root, paths):
+    """Resolve ordered search roots with this consumer's source exclusion."""
+    root = Path(code_root).resolve()
+    return tuple(
+        dict.fromkeys(
+            str(canonical_environment_path(path))
+            for path in paths
+            if path
+            and Path(path).is_dir()
+            and not Path(path).resolve().is_relative_to(root)
+        ),
+    )
+
+
+def _file_top_levels(declared, files):
+    """Use the same file-to-provider rules for baseline and fresh audits."""
+    tops = set(declared)
+    for path in files:
+        parts = str(path).replace("\\", "/").split("/")
+        part = parts[0]
+        # Scripts are not import providers; real package markers are.
+        if (
+            len(parts) == 2
+            and part in {"bin", "Scripts"}
+            and not parts[1].casefold().startswith("__init__.")
+        ):
+            continue
+        if part not in {"", ".", ".."} and not part.endswith(
+            (".dist-info", ".egg-info"),
+        ):
+            tops.add(part.split(".", 1)[0])
+    return tuple(sorted(tops))
+
+
+def _complete_dependency_top_levels(snapshot, names):
+    """Inspect a pinned set of existing providers without importing them."""
+    rows = dict(snapshot.distributions)
+    for name in names:
+        if name not in rows:
+            continue
+        row = rows[name]
+        distribution = metadata.Distribution.at(row["metadata_path"])
+        rows[name] = {
+            **row,
+            "top_level": _file_top_levels(
+                row["top_level"],
+                distribution.files or (),
+            ),
+        }
+    return replace(snapshot, distributions=rows)
+
+
 # Inventory and relevant-closure rejection form one child-only audit.
 # pylint: disable=too-many-branches,too-many-statements,protected-access
 def observe_dependencies(
@@ -614,58 +936,79 @@ def observe_dependencies(
     *,
     _embedded_owners=None,
     _record_reads=None,
-) -> DependencySnapshot:
+    _inventory=None,
+) -> DependencySnapshot | DependencyReadEvidence:
     """Inspect this interpreter's paths before candidate imports execute."""
-    excluded = {Path(packet["code_root"]).resolve()}
-    sites = tuple(
-        dict.fromkeys(
-            str(canonical_environment_path(item))
-            for item in packet["_audit_sites"]
-            if item
-            and Path(item).is_dir()
-            and not any(
-                Path(item).resolve().is_relative_to(root) for root in excluded
+    if _record_reads is None and _inventory is not None:
+        _record_reads = _inventory.setdefault("records", {})
+    if packet.get("mode", "audit") != "audit":
+        from .runtime import _requirements
+
+        requirements = (
+            packet["_requirements"]
+            if "_requirements" in packet
+            else _requirements(packet.get("requirements_path"))
+        )
+        view, relevant = read_dependency_inventory(
+            packet["code_root"],
+            packet["_audit_sites"],
+            requirements,
+        )
+        for warning in view.warnings:
+            logging.getLogger(__name__).warning(
+                "Dependency warning: %s",
+                warning,
             )
-        ),
-    )
+        return DependencyReadEvidence(
+            os.path.abspath(sys.executable),
+            sys.prefix,
+            view.sites,
+            view.marker_environment,
+            tuple(str(tag) for tag in sys_tags()),
+            {
+                name: view.distributions.get(name, {}).get("version")
+                for name in relevant
+            },
+            view.dependency_sites,
+            view.warnings,
+        )
+    sites = _inventory_sites(packet["code_root"], packet["_audit_sites"])
     embedded_sites = set()
     rows, invalid, observed = _installed_metadata(
         sites,
         embedded_sites=embedded_sites,
         embedded_owners=_embedded_owners,
         record_reads=_record_reads,
+        inventory=_inventory,
     )
     from .runtime import _requirements
 
     scanned = set()
     environment = default_environment()
     for name, _ in _dependency_closure(
-        _requirements(packet.get("requirements_path")),
+        packet.get(
+            "_requirements",
+            _requirements(packet.get("requirements_path")),
+        ),
         rows,
         environment,
     ):
-        if name in invalid:
+        if name in invalid and not packet.get("_reuse_ambiguous", False):
+            logging.getLogger(__name__).warning(
+                "Dependency audit refused package %r: %s",
+                name,
+                invalid[name],
+            )
             raise dependency_error(invalid[name])
         if name in rows and name not in scanned:
-            tops = set(rows[name]["top_level"])
-            for path in observed[name].files or ():
-                parts = str(path).replace("\\", "/").split("/")
-                part = parts[0]
-                # Scripts are not import providers; real package markers are.
-                if (
-                    len(parts) == 2
-                    and part in {"bin", "Scripts"}
-                    and not parts[1].casefold().startswith("__init__.")
-                ):
-                    continue
-                if part not in {"", ".", ".."} and not part.endswith(
-                    (".dist-info", ".egg-info"),
-                ):
-                    tops.add(part.split(".", 1)[0])
-            rows[name]["top_level"] = tuple(sorted(tops))
+            rows[name]["top_level"] = _file_top_levels(
+                rows[name]["top_level"],
+                observed[name].files or (),
+            )
             scanned.add(name)
-    for name in invalid:
-        rows.pop(name, None)
+    if not packet.get("_reuse_ambiguous", False):
+        for name in invalid:
+            rows.pop(name, None)
     return DependencySnapshot.from_mapping(
         {
             "executable": os.path.abspath(sys.executable),
@@ -682,6 +1025,144 @@ def observe_dependencies(
                 ),
             ),
         },
+    )
+
+
+@dataclass(frozen=True)
+class _ReadInventory:
+    """Scoped metadata for a read decision, deliberately not audit evidence."""
+
+    sites: tuple[str, ...]
+    dependency_sites: tuple[str, ...]
+    marker_environment: Mapping[str, str]
+    distributions: Mapping[str, Mapping[str, Any]]
+    invalid: Mapping[str, str]
+    embedded_owners: Mapping[str, str]
+    warnings: tuple[str, ...] = ()
+
+
+def read_dependency_inventory(
+    code_root,
+    paths,
+    requirements,
+    *,
+    marker_environment=None,
+):
+    """Read package headers for loading; ownership belongs to the writer."""
+    from importlib.machinery import PathFinder
+    from ..dependency_gate import _import_name
+    from ..dependency_maintenance import authorized, check_admission
+
+    sites = _inventory_sites(code_root, paths)
+    for site in sites:
+        check_admission(site)
+        if repair_marker(site).exists() and not authorized(site):
+            raise dependency_error("DEPENDENCY_REPAIR_REQUIRED")
+    environment = dict(marker_environment or default_environment())
+    rows, invalid, warnings = {}, {}, []
+
+    class RequiredDistributions(dict):
+        def get(self, name, default=None):
+            if name in self:
+                return super().get(name, default)
+            found = None
+            for distribution in metadata.Distribution.discover(
+                name=name,
+                path=list(sites),
+            ):
+                headers = _HeaderDistribution(distribution._path).metadata
+                version = headers.get("Version")
+                try:
+                    if canonicalize_name(
+                        headers.get("Name", ""),
+                    ) != name or not valid_metadata_headers(
+                        headers,
+                        ("Name", "Version"),
+                    ):
+                        raise ValueError("invalid headers")
+                    Version(version)
+                except (ValueError, TypeError):
+                    invalid[name] = "DEPENDENCY_METADATA_INVALID"
+                    continue
+                origin = str(Path(distribution._path).resolve())
+                if found is not None:
+                    if found["metadata_path"] != origin:
+                        invalid[name] = "DEPENDENCY_ENVIRONMENT_AMBIGUOUS"
+                    continue
+                found = {
+                    "version": version,
+                    "metadata_path": origin,
+                    "requires_dist": tuple(
+                        headers.get_all("Requires-Dist", []),
+                    ),
+                    "top_level": (),
+                }
+            if invalid.get(name) == "DEPENDENCY_METADATA_INVALID":
+                raise dependency_error("DEPENDENCY_METADATA_INVALID")
+            if found is not None:
+                from packaging.requirements import Requirement
+
+                try:
+                    for value in found["requires_dist"]:
+                        Requirement(value)
+                except ValueError:
+                    raise dependency_error(
+                        "DEPENDENCY_METADATA_INVALID",
+                    ) from None
+            self[name] = found
+            if found is not None:
+                rows[name] = found
+            return found if found is not None else default
+
+    required = RequiredDistributions()
+    relevant = set()
+    for name, requirement in _dependency_closure(
+        requirements,
+        required,
+        environment,
+        verify_sources=False,
+    ):
+        relevant.add(name)
+        if name in invalid:
+            warnings.append(f"{name}: {invalid[name]}; attempting load")
+        row = required.get(name)
+        if row is None:
+            top = _import_name(requirement).split(".", 1)[0]
+            if (
+                name in invalid
+                or top in sys.modules
+                or PathFinder.find_spec(top, sites)
+            ):
+                warnings.append(
+                    f"{requirement}: installed version unknown; attempting load",
+                )
+                continue
+            raise ProtocolValidationError(
+                str(requirement),
+                reason_code="DEPENDENCY_UNSATISFIED",
+            )
+        if not requirement.specifier.contains(
+            row["version"],
+            prereleases=True,
+        ):
+            warnings.append(
+                f"{requirement}: installed {row['version']}; attempting load",
+            )
+        if requirement.url:
+            warnings.append(
+                f"{requirement}: installed source unknown; attempting load",
+            )
+    return (
+        _ReadInventory(
+            sites,
+            dependency_sites(sites),
+            environment,
+            rows,
+            invalid,
+            {},
+            tuple(dict.fromkeys(warnings)),
+        ),
+        relevant,
     )
 
 
@@ -709,116 +1190,3 @@ def validate_driver(component: Any) -> None:
             method,
         ):
             raise dependency_error("ENTRYPOINT_INVALID")
-
-
-def _owned_import_paths(row, tops):
-    """Read RECORD ownership from an already selected metadata origin."""
-    distribution = metadata.Distribution.at(row["metadata_path"])
-    if distribution.version != row["version"]:
-        raise dependency_error("DEPENDENCY_ORIGIN_INVALID")
-    files = distribution.files
-    root = Path(row["metadata_path"]).parent
-    owned = set()
-    provided = set(row["top_level"]).intersection(tops)
-    for item in files or ():
-        relative = Path(str(item))
-        if relative.is_absolute() or ".." in relative.parts:
-            continue
-        top = relative.parts[0].split(".", 1)[0]
-        if top in tops:
-            provided.add(top)
-            # Metadata root is canonical and RECORD is relative/traversal-free.
-            # Index lexical ownership without stat/realpath for every installed
-            # file; actual imported locations are resolved and fenced below.
-            owned.add(root / relative)
-    directories = {
-        parent
-        for path in owned
-        for parent in path.parents
-        if parent.is_relative_to(root)
-    }
-    return root, provided, owned, directories, files is not None
-
-
-def check_import_origins(snapshot, code_root, relevant) -> None:
-    """Fence imported SDK modules and namespace portions to metadata owners."""
-    rows = [snapshot.distributions[name] for name in relevant]
-    tops = {top for row in rows for top in row["top_level"]}
-    modules = {
-        name: module
-        for name, module in tuple(sys.modules.items())
-        if name.split(".", 1)[0] in tops and module is not None
-    }
-    resolved = {}
-    for module in modules.values():
-        locations = list(getattr(module, "__path__", ()))
-        origin = getattr(module, "__file__", None)
-        if origin:
-            locations.append(origin)
-        for location in locations:
-            if location not in resolved:
-                resolved[location] = Path(location).resolve()
-            if resolved[location].is_relative_to(code_root):
-                raise dependency_error("DEPENDENCY_ORIGIN_INVALID")
-    # Restrict RECORD reads to observed providers for relevant namespaces.
-    # Relevant transitive providers have their top-level names read at audit.
-    providers = [
-        row
-        for row in snapshot.distributions.values()
-        if set(row["top_level"]).intersection(tops)
-    ]
-    owners = [_owned_import_paths(row, tops) for row in providers]
-    for name, module in modules.items():
-        module_name = getattr(module, "__name__", name)
-        # requests.packages aliases the actual urllib3 module objects. Resolve
-        # such aliases only through an already imported, identical module.
-        identity_name = (
-            module_name if sys.modules.get(module_name) is module else name
-        )
-        top = identity_name.split(".", 1)[0]
-        locations = list(getattr(module, "__path__", ()))
-        origin = getattr(module, "__file__", None)
-        if origin:
-            locations.append(origin)
-        for location in locations:
-            path = resolved[location]
-            directory = location in getattr(module, "__path__", ())
-            accepted = False
-            for root, provided, owned, directories, has_record in owners:
-                if top not in provided or not path.is_relative_to(root):
-                    continue
-                if has_record:
-                    accepted = path in (directories if directory else owned)
-                else:
-                    # Older distributions may omit RECORD; their selected site
-                    # still fences plain modules and package search portions.
-                    accepted = path == root / (
-                        top + ".py"
-                    ) or path.is_relative_to(root / top)
-                if accepted:
-                    break
-            if not accepted:
-                raise dependency_error("DEPENDENCY_ORIGIN_INVALID")
-
-
-def require_dependencies(
-    snapshot: DependencySnapshot,
-    packet: Mapping[str, Any],
-) -> set[str]:
-    """Require the closure and return its canonical distribution names."""
-    from .runtime import _requirements
-
-    relevant = set()
-    for name, requirement in _dependency_closure(
-        _requirements(packet.get("requirements_path")),
-        snapshot.distributions,
-        snapshot.marker_environment,
-    ):
-        row = snapshot.distributions.get(name)
-        if row is None or not requirement.specifier.contains(
-            Version(row["version"]),
-            prereleases=True,
-        ):
-            raise dependency_error("DEPENDENCY_UNSATISFIED")
-        relevant.add(name)
-    return relevant
